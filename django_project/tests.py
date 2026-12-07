@@ -159,8 +159,22 @@ class MQTTClientModuleTests(SimpleTestCase):
         self.assertTrue(ok1)
         self.assertTrue(ok2)
         # Ensure publish called with the right topics
-        calls = [mock.call('t/move', mock.ANY), mock.call('t/goal', mock.ANY)]
+        calls = [mock.call('t/move', mock.ANY), mock.call('t/goal', mock.ANY, qos=1)]
         self.fake_client.publish.assert_has_calls(calls, any_order=True)
+
+    def test_goal_is_map_posestamped_with_unit_quaternion(self):
+        import json, math
+        self.mqtt_module.is_connected = True
+        for yaw in (0.0, math.pi / 2, -2.5, math.pi):
+            self.mqtt_module.send_move_base_goal(1.0, 2.0, yaw)
+            goal = json.loads(self.fake_client.publish.call_args[0][1])
+            self.assertEqual(goal['header']['frame_id'], 'map')
+            q = goal['pose']['orientation']
+            self.assertAlmostEqual(q['x'] ** 2 + q['y'] ** 2 + q['z'] ** 2 + q['w'] ** 2, 1.0)
+            # Round trip through the same yaw extraction the webapp uses for poses.
+            back = math.atan2(2 * (q['w'] * q['z'] + q['x'] * q['y']),
+                              1 - 2 * (q['y'] ** 2 + q['z'] ** 2))
+            self.assertAlmostEqual(math.remainder(back - yaw, 2 * math.pi), 0.0, places=6)
 
     def test_config_precedence_env(self):
         # Confirm that map config was applied too

@@ -194,14 +194,26 @@ def send_movement_command(linear_x=0.0, linear_y=0.0, angular_z=0.0):
         return False
 
 
-def send_move_base_goal(position_x, position_y, orientation_z):
+def yaw_to_quaternion(yaw):
+    """Planar yaw (rad) -> geometry_msgs/Quaternion dict (rotation about z)."""
+    return {"x": 0.0, "y": 0.0, "z": math.sin(yaw / 2.0), "w": math.cos(yaw / 2.0)}
+
+
+def send_move_base_goal(position_x, position_y, orientation_z, frame_id="map"):
     """
-    Send a move_base_goal command to navigate the robot to a specific pose.
+    Send a navigation goal (geometry_msgs/PoseStamped in the map frame).
+
+    The robot bridges this topic to Nav2's /goal_pose (cmeresearch_bringup
+    mqtt_bridge_params), like the "Nav2 Goal" tool in RViz.
 
     Args:
-        position_x (float): Target X position in meters
-        position_y (float): Target Y position in meters
-        orientation_z (float): Target orientation in radians
+        position_x (float): Target X position in meters (map frame)
+        position_y (float): Target Y position in meters (map frame)
+        orientation_z (float): Target heading as yaw angle in radians -- this
+            is what a saved RobotPose stores. It used to be sent unconverted as
+            quaternion {z: yaw, w: 1}, which is only right for yaw = 0
+            (90 deg came out as ~115 deg).
+        frame_id (str): Frame of the pose (saved poses are map-frame poses).
 
     Returns:
         bool: True if the command was sent successfully, False otherwise
@@ -210,33 +222,25 @@ def send_move_base_goal(position_x, position_y, orientation_z):
         print("Cannot send goal: MQTT client not connected")
         return False
 
-    # Create a ROS2-compatible move_base_goal message
     goal = {
+        "header": {"frame_id": frame_id, "stamp": {"sec": 0, "nanosec": 0}},
         "pose": {
-            "position": {
-                "x": position_x,
-                "y": position_y,
-                "z": 0.0
-            },
-            "orientation": {
-                "x": 0.0,
-                "y": 0.0,
-                "z": orientation_z,
-                "w": 1.0  # Simplified quaternion
-            }
-        }
+            "position": {"x": float(position_x), "y": float(position_y), "z": 0.0},
+            "orientation": yaw_to_quaternion(float(orientation_z)),
+        },
     }
 
     try:
-        result = mqtt_client.publish(MOVE_BASE_GOAL_TOPIC, json.dumps(goal))
+        # QoS 1: a goal is a single, rare command (not a stream).
+        result = mqtt_client.publish(MOVE_BASE_GOAL_TOPIC, json.dumps(goal), qos=1)
         if result.rc == mqtt.MQTT_ERR_SUCCESS:
-            print(f"Move base goal sent: {goal}")
+            print(f"Navigation goal sent: {goal}")
             return True
         else:
-            print(f"Failed to send move base goal: {result}")
+            print(f"Failed to send navigation goal: {result}")
             return False
     except Exception as e:
-        print(f"Error sending move base goal: {e}")
+        print(f"Error sending navigation goal: {e}")
         return False
 
 

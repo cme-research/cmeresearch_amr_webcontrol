@@ -428,6 +428,15 @@ def navigate_to_pose(request, pose_id):
         # Get the pose from the database
         pose = RobotPose.objects.get(id=pose_id)
 
+        # A pose is only meaningful on the map it was recorded on.
+        current_map = get_map_id()
+        if pose.map_id and pose.map_id != current_map:
+            messages.error(
+                request,
+                f"Pose '{pose.name}' was saved on map '{pose.map_id}', "
+                f"but the robot is on map '{current_map}' - not sent.")
+            return redirect('navigation')
+
         # Send the move_base_goal command
         success = send_move_base_goal(
             position_x=pose.position_x,
