@@ -13,6 +13,11 @@
 //   7) "Aktivieren" gate must be tapped before sticks accept input.
 //   8) AbortController-based request supersession keeps queue depth at 1.
 //   9) Browser-side caps mirror server caps; deadzone kills tremor/drift.
+//  10) Arming is refused while the robot is offline or in emergency stop
+//      (window.amrStatus, maintained by _base.html from the SSE stream).
+//  11) STOP is the real emergency stop: zero twist here *and* the latching
+//      emergency_stop via window.amrEstop() (it used to only send zero, so
+//      Nav2 resumed driving 0.5 s later).
 
 (function () {
     'use strict';
@@ -112,6 +117,7 @@
             signal: inflightAbort.signal,
         }).then(function (r) {
             inflightAbort = null;
+            if (r.status === 401) { disarm({ reason: 'auth' }); return; }
             if (!r.ok) {
                 errorStreak += 1;
                 if (errorStreak >= ERROR_BUDGET) disarm({ reason: 'connection' });
@@ -155,6 +161,8 @@
                 disarm({ reason: 'idle' });
                 return;
             }
+            const blocked = armBlockReason();
+            if (blocked) { disarm({ reason: blocked }); return; }
             if (now - lastTickAt >= TICK_MS) {
                 lastTickAt = now;
                 const t = buildTwist();
@@ -182,8 +190,20 @@
         }
     }
 
+    // Why arming is not allowed right now ('' = allowed).
+    function armBlockReason() {
+        const st = window.amrStatus;
+        if (!st) return '';                      // status not available: do not block
+        if (!st.mqtt) return 'offline';
+        if (!st.robotAlive) return 'robot_offline';
+        if (st.robotState === 'emergency_stop') return 'estop';
+        return '';
+    }
+
     function arm() {
         if (armed) return;
+        const blocked = armBlockReason();
+        if (blocked) { disarm({ reason: blocked }); return; }
         armed = true;
         lastInputAt = performance.now();
         setArmedUI();
@@ -207,7 +227,10 @@
             visibility: ['Auto-gesperrt (Tab versteckt)', 'warning'],
             offline:    ['Auto-gesperrt (Offline)',      'error'],
             connection: ['Verbindung verloren',          'error'],
-            stop:       ['STOP gedrückt',                'warning'],
+            stop:       ['NOT-HALT ausgelöst',           'error'],
+            robot_offline: ['Gesperrt: Roboter offline (keine Daten)', 'error'],
+            estop:      ['Gesperrt: Not-Halt aktiv (erst zurücksetzen)', 'error'],
+            auth:       ['Gesperrt: Anmeldung abgelaufen – bitte neu anmelden', 'error'],
             user:       ['Gesperrt',                     ''],
         };
         const [text, cls] = labels[reason] || ['Gesperrt', ''];
@@ -305,13 +328,18 @@
         });
         // pointerdown (not click) on STOP: react on press, not release.
         // For a panic stop, milliseconds matter.
+        const emergencyStop = function () {
+            disarm({ reason: 'stop' });
+            // Latching e-stop on the robot (state machine), not just zero speed.
+            if (typeof window.amrEstop === 'function') window.amrEstop('teleop');
+        };
         stopBtn.addEventListener('pointerdown', function (ev) {
             ev.preventDefault();
-            disarm({ reason: 'stop' });
+            emergencyStop();
         });
-        // Fallback for non-pointer-event browsers and keyboard activation.
-        stopBtn.addEventListener('click', function () {
-            disarm({ reason: 'stop' });
+        // Keyboard activation (pointerdown already covers mouse/touch/pen).
+        stopBtn.addEventListener('keydown', function (ev) {
+            if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); emergencyStop(); }
         });
     }
 
