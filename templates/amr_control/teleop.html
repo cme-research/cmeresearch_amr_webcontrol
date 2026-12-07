@@ -44,13 +44,17 @@
 <div class="card">
     <div class="card-header"><i class="fas fa-arrows-alt me-2"></i>Movement Control</div>
     <div class="card-body">
-        <div class="joystick-arm-bar" data-endpoint="{% url 'joystick_cmd' %}">
+        <div class="joystick-arm-bar" data-endpoint="{% url 'joystick_cmd' %}"
+             data-max-linear-x="{{ joy_limits.max_linear_x|stringformat:'f' }}"
+             data-max-linear-y="{{ joy_limits.max_linear_y|stringformat:'f' }}"
+             data-max-angular-z="{{ joy_limits.max_angular_z|stringformat:'f' }}"
+             data-drive-type="{{ drive_type }}">
             <span>Status: <span id="joy-arm-status" class="arm-status">Gesperrt</span></span>
             <button type="button" id="joy-arm-btn" class="joystick-arm-btn">Aktivieren</button>
         </div>
         <div class="joystick-row">
             <div class="joystick-zone disarmed" id="joy-linear">
-                <span class="joy-label">Linear (vorne / seitlich)</span>
+                <span class="joy-label">{% if drive_type == 'diff' %}Linear (vor / zurück){% else %}Linear (vorne / seitlich){% endif %}</span>
             </div>
             <button type="button" id="joy-stop" class="joystick-stop" aria-label="Notaus">STOP</button>
             <div class="joystick-zone disarmed" id="joy-angular">

@@ -1,13 +1,12 @@
 from django.shortcuts import render, redirect
 from django.urls import reverse
 from django.contrib import messages
-from django.contrib.auth.decorators import login_required
+from django.contrib.auth.decorators import login_not_required, login_required
 from django_project import robot_config as rc
 from django_project import mqtt_client as _mc
 
 # Create your views here.
 from django.http import HttpResponse, JsonResponse, FileResponse, Http404
-from django.views.decorators.csrf import csrf_exempt
 import time
 from django.http import StreamingHttpResponse
 from django.views.decorators.http import require_POST, require_GET
@@ -26,7 +25,7 @@ from django_project.mqtt_client import (
     send_move_base_goal, get_current_pose, get_map_data, mqtt_client,
     VELOCITY_DEFAULTS, send_robot_command, get_current_robot_state,
     get_nav_status, get_nav_feedback, get_system_stats, get_motor_feedback,
-    get_map_id, LIMITS, DOCKER_LOG_CONTAINER,
+    get_map_id, LIMITS, DOCKER_LOG_CONTAINER, get_data_ages, robot_alive,
 )
 from .models import RobotPose
 import json
@@ -55,8 +54,22 @@ def _clamp(value, limit):
     return v
 
 def teleop_view(request):
-    """Phone-first teleop page: status mini-row + joystick."""
-    return render(request, 'amr_control/teleop.html', {'active_page': 'teleop'})
+    """Phone-first teleop page: status mini-row + joystick.
+
+    The joystick scales full deflection to the *configured* limits (it used to
+    hard-code 0.4 m/s against a 0.31 m/s server cap, so the outer part of the
+    stick did nothing) and locks the strafe axis on a diff-drive robot.
+    """
+    return render(request, 'amr_control/teleop.html', {
+        'active_page': 'teleop',
+        'joy_limits': {
+            'max_linear_x': _mc.LIMITS.get('max_linear_x', MAX_LINEAR_X),
+            'max_linear_y': (0.0 if _mc.DRIVE_TYPE == 'diff'
+                             else _mc.LIMITS.get('max_linear_y', MAX_LINEAR_Y)),
+            'max_angular_z': _mc.LIMITS.get('max_angular_z', MAX_ANGULAR_Z),
+        },
+        'drive_type': _mc.DRIVE_TYPE,
+    })
 
 
 def mission_view(request):
@@ -86,7 +99,6 @@ def button_view(request):
     return teleop_view(request)
 
 
-@csrf_exempt
 def handle_button(request):
     """Handle button clicks and call corresponding methods."""
     if request.method == 'POST':
@@ -99,22 +111,6 @@ def handle_button(request):
             return button2_action(request)
         elif button_type == 'button3':
             return button3_action(request)
-
-        # Movement control buttons
-        elif button_type == 'move_forward':
-            return move_forward(request)
-        elif button_type == 'move_backward':
-            return move_backward(request)
-        elif button_type == 'move_left':
-            return move_left(request)
-        elif button_type == 'move_right':
-            return move_right(request)
-        elif button_type == 'rotate_clockwise':
-            return rotate_clockwise(request)
-        elif button_type == 'rotate_counterclockwise':
-            return rotate_counterclockwise(request)
-        elif button_type == 'stop_robot':
-            return stop_robot(request)
 
         # Pose management buttons
         elif button_type == 'save_pose':
@@ -174,169 +170,6 @@ def button3_action(request):
     return redirect('button_page')
 
 
-# Movement control functions
-def move_forward(request):
-    """Send command to move the robot forward."""
-    success = send_movement_command(linear_x=VELOCITY_DEFAULTS.get('forward', 0.2), linear_y=0.0, angular_z=0.0)
-
-    message = "Moving forward" if success else "Failed to send movement command"
-    status = "success" if success else "error"
-
-    if success:
-        messages.success(request, message)
-    else:
-        messages.error(request, message)
-
-    # Return JSON response for AJAX requests
-    if is_ajax(request):
-        return JsonResponse({
-            'status': status,
-            'message': message
-        })
-
-    # Return redirect for non-AJAX requests
-    return redirect('button_page')
-
-
-def move_backward(request):
-    """Send command to move the robot backward."""
-    success = send_movement_command(linear_x=VELOCITY_DEFAULTS.get('backward', -0.2), linear_y=0.0, angular_z=0.0)
-
-    message = "Moving backward" if success else "Failed to send movement command"
-    status = "success" if success else "error"
-
-    if success:
-        messages.success(request, message)
-    else:
-        messages.error(request, message)
-
-    # Return JSON response for AJAX requests
-    if is_ajax(request):
-        return JsonResponse({
-            'status': status,
-            'message': message
-        })
-
-    # Return redirect for non-AJAX requests
-    return redirect('button_page')
-
-
-def move_left(request):
-    """Send command to move the robot left (sideways)."""
-    success = send_movement_command(linear_x=0.0, linear_y=VELOCITY_DEFAULTS.get('left', 0.2), angular_z=0.0)
-
-    message = "Moving left" if success else "Failed to send movement command"
-    status = "success" if success else "error"
-
-    if success:
-        messages.success(request, message)
-    else:
-        messages.error(request, message)
-
-    # Return JSON response for AJAX requests
-    if is_ajax(request):
-        return JsonResponse({
-            'status': status,
-            'message': message
-        })
-
-    # Return redirect for non-AJAX requests
-    return redirect('button_page')
-
-
-def move_right(request):
-    """Send command to move the robot right (sideways)."""
-    success = send_movement_command(linear_x=0.0, linear_y=VELOCITY_DEFAULTS.get('right', -0.2), angular_z=0.0)
-
-    message = "Moving right" if success else "Failed to send movement command"
-    status = "success" if success else "error"
-
-    if success:
-        messages.success(request, message)
-    else:
-        messages.error(request, message)
-
-    # Return JSON response for AJAX requests
-    if is_ajax(request):
-        return JsonResponse({
-            'status': status,
-            'message': message
-        })
-
-    # Return redirect for non-AJAX requests
-    return redirect('button_page')
-
-
-def rotate_clockwise(request):
-    """Send command to rotate the robot clockwise."""
-    success = send_movement_command(linear_x=0.0, linear_y=0.0, angular_z=-0.5)
-
-    message = "Rotating clockwise" if success else "Failed to send movement command"
-    status = "success" if success else "error"
-
-    if success:
-        messages.success(request, message)
-    else:
-        messages.error(request, message)
-
-    # Return JSON response for AJAX requests
-    if is_ajax(request):
-        return JsonResponse({
-            'status': status,
-            'message': message
-        })
-
-    # Return redirect for non-AJAX requests
-    return redirect('button_page')
-
-
-def rotate_counterclockwise(request):
-    """Send command to rotate the robot counter-clockwise."""
-    success = send_movement_command(linear_x=0.0, linear_y=0.0, angular_z=0.5)
-
-    message = "Rotating counter-clockwise" if success else "Failed to send movement command"
-    status = "success" if success else "error"
-
-    if success:
-        messages.success(request, message)
-    else:
-        messages.error(request, message)
-
-    # Return JSON response for AJAX requests
-    if is_ajax(request):
-        return JsonResponse({
-            'status': status,
-            'message': message
-        })
-
-    # Return redirect for non-AJAX requests
-    return redirect('button_page')
-
-
-def stop_robot(request):
-    """Send command to stop the robot."""
-    success = send_movement_command(linear_x=0.0, linear_y=0.0, angular_z=0.0)
-
-    message = "Robot stopped" if success else "Failed to send movement command"
-    status = "success" if success else "error"
-
-    if success:
-        messages.success(request, message)
-    else:
-        messages.error(request, message)
-
-    # Return JSON response for AJAX requests
-    if is_ajax(request):
-        return JsonResponse({
-            'status': status,
-            'message': message
-        })
-
-    # Return redirect for non-AJAX requests
-    return redirect('button_page')
-
-
-@csrf_exempt
 @require_POST
 def joystick_cmd(request):
     """Continuous teleop endpoint for the touch-joystick UI.
@@ -355,13 +188,71 @@ def joystick_cmd(request):
     lx = _clamp(payload.get('linear_x', 0.0), _mc.LIMITS.get('max_linear_x', MAX_LINEAR_X))
     ly = _clamp(payload.get('linear_y', 0.0), _mc.LIMITS.get('max_linear_y', MAX_LINEAR_Y))
     az = _clamp(payload.get('angular_z', 0.0), _mc.LIMITS.get('max_angular_z', MAX_ANGULAR_Z))
+    if _mc.DRIVE_TYPE == 'diff':
+        ly = 0.0  # a diff-drive base cannot strafe
+
+    # Out-of-order protection: the browser aborts a superseded request, but an
+    # aborted request may still reach the server *after* the zero sent on
+    # stick release -- the robot would then drive on for up to 0.5 s.
+    # Commands carry (sid, seq); a non-zero command older than the newest one
+    # seen for that page is dropped. Zero is always published.
+    moving = (lx, ly, az) != (0.0, 0.0, 0.0)
+    stale = _is_stale_joystick_command(payload.get('sid'), payload.get('seq'))  # records zeros too
+    if moving and stale:
+        return JsonResponse({'status': 'stale', 'sent': None,
+                             'mqtt_connected': get_connection_status()}, status=200)
 
     ok = send_movement_command(linear_x=lx, linear_y=ly, angular_z=az)
     return JsonResponse({
         'status': 'success' if ok else 'error',
         'sent': {'linear_x': lx, 'linear_y': ly, 'angular_z': az},
         'mqtt_connected': get_connection_status(),
+        'robot_alive': robot_alive(),
     }, status=200 if ok else 503)
+
+
+@login_not_required
+@require_POST
+def estop_view(request):
+    """Emergency stop, reachable from every page -- also without a login.
+
+    Stopping must never be blocked by an expired session; CSRF protection
+    still applies, so a foreign web page cannot trigger it. Publishes a zero
+    twist (immediate brake via twist_mux) and the latching ``emergency_stop``
+    state-machine command (QoS 1, so Nav2 cannot simply resume driving). The
+    response only says the command left the webapp; the page confirms the
+    e-stop from the robot_state the robot reports back.
+    """
+    zero_ok = send_movement_command(linear_x=0.0, linear_y=0.0, angular_z=0.0)
+    estop_ok = send_robot_command("emergency_stop")
+    ok = zero_ok and estop_ok
+    return JsonResponse({
+        'status': 'success' if ok else 'error',
+        'message': ('Emergency stop sent - waiting for the robot to confirm'
+                    if ok else 'Emergency stop could NOT be sent (MQTT not connected)'),
+        'mqtt_connected': get_connection_status(),
+        'robot_alive': robot_alive(),
+    }, status=200 if ok else 503)
+
+
+_joy_last_seq = {}          # page session id -> newest seq seen
+_JOY_MAX_SESSIONS = 64
+
+
+def _is_stale_joystick_command(sid, seq):
+    """True if (sid, seq) is older than a command already seen for sid.
+
+    Commands without sid/seq (older clients) are never treated as stale.
+    """
+    if not isinstance(sid, str) or not sid or isinstance(seq, bool) or not isinstance(seq, int):
+        return False
+    last = _joy_last_seq.get(sid)
+    if last is not None and seq <= last:
+        return True
+    if last is None and len(_joy_last_seq) >= _JOY_MAX_SESSIONS:
+        _joy_last_seq.pop(next(iter(_joy_last_seq)))  # forget the oldest page
+    _joy_last_seq[sid] = seq
+    return False
 
 
 def next_pose_name():
@@ -427,6 +318,15 @@ def navigate_to_pose(request, pose_id):
     try:
         # Get the pose from the database
         pose = RobotPose.objects.get(id=pose_id)
+
+        # A pose is only meaningful on the map it was recorded on.
+        current_map = get_map_id()
+        if pose.map_id and pose.map_id != current_map:
+            messages.error(
+                request,
+                f"Pose '{pose.name}' was saved on map '{pose.map_id}', "
+                f"but the robot is on map '{current_map}' - not sent.")
+            return redirect('navigation')
 
         # Send the move_base_goal command
         success = send_move_base_goal(
@@ -553,14 +453,24 @@ def map_image(request):
 
 
 def docker_logs_stream(request):
-    """Stream Docker container logs to the frontend using SSE."""
-    container = request.GET.get('container', DOCKER_LOG_CONTAINER)
-    tail = request.GET.get('tail', '100')
+    """Stream the configured container's logs to the frontend using SSE.
+
+    Only the configured container (``docker_log_container``) can be tailed:
+    the name used to come straight from the query string. The ``docker logs
+    -f`` child is terminated when the browser disconnects -- before, every
+    (re)connect leaked one process.
+    """
+    container = _mc.DOCKER_LOG_CONTAINER
+    try:
+        tail = str(min(max(int(request.GET.get('tail', '100')), 0), 1000))
+    except ValueError:
+        tail = '100'
 
     def event_stream():
+        proc = None
         try:
             proc = subprocess.Popen(
-                ['docker', 'logs', '-f', '--tail', tail, container],
+                ['docker', 'logs', '-f', '--tail', tail, '--', container],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -570,6 +480,14 @@ def docker_logs_stream(request):
                 yield f"data: {escaped}\n\n"
         except Exception as e:
             yield f"data: {json.dumps(f'Error: {e}')}\n\n"
+        finally:
+            # Runs when the client disconnects (generator closed).
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
 
     return StreamingHttpResponse(event_stream(), content_type='text/event-stream')
 
@@ -630,6 +548,8 @@ def mqtt_stream_view(request):
                     message = dict(message)
                     rs = get_current_robot_state()
                     message['mqtt_connected'] = current_status
+                    message['robot_alive'] = robot_alive()
+                    message['data_ages'] = get_data_ages()
                     message.setdefault('robot_state', rs['state'])
                     message.setdefault('driver_names', rs.get('driver_names', []))
                     message.setdefault('driver_states', rs.get('driver_states', []))
@@ -654,6 +574,8 @@ def mqtt_stream_view(request):
                     rs = get_current_robot_state()
                     status_message = {
                         'mqtt_connected': current_status,
+                        'robot_alive': robot_alive(),
+                        'data_ages': get_data_ages(),
                         'status_update': True,
                         'robot_state': rs['state'],
                         'driver_names': rs.get('driver_names', []),

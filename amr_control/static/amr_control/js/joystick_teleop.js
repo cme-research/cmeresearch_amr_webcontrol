@@ -12,7 +12,13 @@
 //   6) Auto-disarm after ARM_TIMEOUT_MS without user input.
 //   7) "Aktivieren" gate must be tapped before sticks accept input.
 //   8) AbortController-based request supersession keeps queue depth at 1.
-//   9) Browser-side caps mirror server caps; deadzone kills tremor/drift.
+//   9) Browser caps = configured server caps (rendered into the page);
+//      deadzone kills tremor/drift; diff drive locks the strafe axis.
+//  10) Arming is refused while the robot is offline or in emergency stop
+//      (window.amrStatus, maintained by _base.html from the SSE stream).
+//  11) STOP is the real emergency stop: zero twist here *and* the latching
+//      emergency_stop via window.amrEstop() (it used to only send zero, so
+//      Nav2 resumed driving 0.5 s later).
 
 (function () {
     'use strict';
@@ -23,9 +29,18 @@
     const TICK_MS        = 50;             // 20 Hz publish loop
     const ARM_TIMEOUT_MS = 60 * 1000;      // disarm after 60 s of zero input
     const DEADZONE       = 0.08;           // 8 % of stick radius
-    const MAX_LINEAR_X   = 0.4;            // m/s   -- mirror views.py
-    const MAX_LINEAR_Y   = 0.3;            // m/s
-    const MAX_ANGULAR_Z  = 0.8;            // rad/s
+    // Caps come from the page (data-max-* on the arm bar, rendered from the
+    // configured limits) so full stick deflection == the server cap. These
+    // are only fallbacks.
+    let MAX_LINEAR_X     = 0.31;           // m/s
+    let MAX_LINEAR_Y     = 0.3;            // m/s (0 on a diff-drive robot)
+    let MAX_ANGULAR_Z    = 0.8;            // rad/s
+    let DRIVE_TYPE       = 'mecanum';
+    // Ordering: every command carries this page's id and a rising sequence
+    // number so the server can drop a delayed (aborted) command that arrives
+    // after a newer one.
+    const SID = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    let seq = 0;
     const ERROR_BUDGET   = 3;              // consecutive network errors -> disarm
 
     let armed           = false;
@@ -108,10 +123,11 @@
                 'X-Requested-With': 'XMLHttpRequest',
                 'X-CSRFToken': getCsrfToken(),
             },
-            body: JSON.stringify(twist),
+            body: JSON.stringify(Object.assign({ sid: SID, seq: ++seq }, twist)),
             signal: inflightAbort.signal,
         }).then(function (r) {
             inflightAbort = null;
+            if (r.status === 401) { disarm({ reason: 'auth' }); return; }
             if (!r.ok) {
                 errorStreak += 1;
                 if (errorStreak >= ERROR_BUDGET) disarm({ reason: 'connection' });
@@ -139,7 +155,7 @@
                     'X-Requested-With': 'XMLHttpRequest',
                     'X-CSRFToken': getCsrfToken(),
                 },
-                body: JSON.stringify({ linear_x: 0, linear_y: 0, angular_z: 0 }),
+                body: JSON.stringify({ sid: SID, seq: ++seq, linear_x: 0, linear_y: 0, angular_z: 0 }),
                 keepalive: true,
             }).catch(function () { /* silent — best-effort */ });
         } catch (_) { /* noop */ }
@@ -155,6 +171,8 @@
                 disarm({ reason: 'idle' });
                 return;
             }
+            const blocked = armBlockReason();
+            if (blocked) { disarm({ reason: blocked }); return; }
             if (now - lastTickAt >= TICK_MS) {
                 lastTickAt = now;
                 const t = buildTwist();
@@ -182,8 +200,20 @@
         }
     }
 
+    // Why arming is not allowed right now ('' = allowed).
+    function armBlockReason() {
+        const st = window.amrStatus;
+        if (!st) return '';                      // status not available: do not block
+        if (!st.mqtt) return 'offline';
+        if (!st.robotAlive) return 'robot_offline';
+        if (st.robotState === 'emergency_stop') return 'estop';
+        return '';
+    }
+
     function arm() {
         if (armed) return;
+        const blocked = armBlockReason();
+        if (blocked) { disarm({ reason: blocked }); return; }
         armed = true;
         lastInputAt = performance.now();
         setArmedUI();
@@ -207,7 +237,10 @@
             visibility: ['Auto-gesperrt (Tab versteckt)', 'warning'],
             offline:    ['Auto-gesperrt (Offline)',      'error'],
             connection: ['Verbindung verloren',          'error'],
-            stop:       ['STOP gedrückt',                'warning'],
+            stop:       ['NOT-HALT ausgelöst',           'error'],
+            robot_offline: ['Gesperrt: Roboter offline (keine Daten)', 'error'],
+            estop:      ['Gesperrt: Not-Halt aktiv (erst zurücksetzen)', 'error'],
+            auth:       ['Gesperrt: Anmeldung abgelaufen – bitte neu anmelden', 'error'],
             user:       ['Gesperrt',                     ''],
         };
         const [text, cls] = labels[reason] || ['Gesperrt', ''];
@@ -222,14 +255,17 @@
         const accent = (getComputedStyle(document.documentElement)
             .getPropertyValue('--accent-primary') || '#2c5282').trim();
 
-        linJoy = nipplejs.create({
+        const linOpts = {
             zone: linZone,
             mode: 'static',
             position: { left: '50%', top: '50%' },
             color: accent,
             size: 130,
             restJoystick: true,
-        });
+        };
+        // Diff drive cannot strafe: lock the linear stick to forward/back.
+        if (DRIVE_TYPE === 'diff' || MAX_LINEAR_Y <= 0) linOpts.lockY = true;
+        linJoy = nipplejs.create(linOpts);
         angJoy = nipplejs.create({
             zone: angZone,
             mode: 'static',
@@ -305,13 +341,18 @@
         });
         // pointerdown (not click) on STOP: react on press, not release.
         // For a panic stop, milliseconds matter.
+        const emergencyStop = function () {
+            disarm({ reason: 'stop' });
+            // Latching e-stop on the robot (state machine), not just zero speed.
+            if (typeof window.amrEstop === 'function') window.amrEstop('teleop');
+        };
         stopBtn.addEventListener('pointerdown', function (ev) {
             ev.preventDefault();
-            disarm({ reason: 'stop' });
+            emergencyStop();
         });
-        // Fallback for non-pointer-event browsers and keyboard activation.
-        stopBtn.addEventListener('click', function () {
-            disarm({ reason: 'stop' });
+        // Keyboard activation (pointerdown already covers mouse/touch/pen).
+        stopBtn.addEventListener('keydown', function (ev) {
+            if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); emergencyStop(); }
         });
     }
 
@@ -332,6 +373,14 @@
         const armBar = armBtn.closest('.joystick-arm-bar');
         const ep = armBar && armBar.getAttribute('data-endpoint');
         if (ep) ENDPOINT = ep;
+        const num = function (attr, fallback) {
+            const v = armBar ? parseFloat(armBar.getAttribute(attr)) : NaN;
+            return (isFinite(v) && v >= 0) ? v : fallback;
+        };
+        MAX_LINEAR_X  = num('data-max-linear-x',  MAX_LINEAR_X);
+        MAX_LINEAR_Y  = num('data-max-linear-y',  MAX_LINEAR_Y);
+        MAX_ANGULAR_Z = num('data-max-angular-z', MAX_ANGULAR_Z);
+        DRIVE_TYPE    = (armBar && armBar.getAttribute('data-drive-type')) || DRIVE_TYPE;
         if (!initJoysticks()) {
             setStatus('Joystick-Init fehlgeschlagen', 'error');
             return;

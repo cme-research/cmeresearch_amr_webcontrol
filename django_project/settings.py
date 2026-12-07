@@ -10,6 +10,8 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/dev/ref/settings/
 """
 
+import os
+import secrets
 from pathlib import Path
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -19,13 +21,48 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/dev/howto/deployment/checklist/
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-ka-6165%-j@_3soc-0+k)g=2%80f-2u6pb7%ge&(4_4e)hemwd'
+# Persistent, writable directory for the database and the generated secret
+# key. The deployment mounts one (cmexa_install: <deploy dir>/webapp-data) so
+# saved poses survive container recreation; defaults to the project dir.
+DATA_DIR = Path(os.getenv('DJANGO_DATA_DIR', BASE_DIR))
 
-# SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
 
-ALLOWED_HOSTS = ['*']
+def _env_bool(name, default=False):
+    return os.getenv(name, str(default)).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _secret_key():
+    """DJANGO_SECRET_KEY, else a random key persisted in DATA_DIR.
+
+    The key used to be hard-coded in the (public) repository, so anyone could
+    forge session cookies.
+    """
+    key = os.getenv('DJANGO_SECRET_KEY')
+    if key:
+        return key
+    path = DATA_DIR / 'secret_key'
+    try:
+        return path.read_text().strip()
+    except FileNotFoundError:
+        key = secrets.token_urlsafe(50)
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            path.write_text(key)
+            path.chmod(0o600)
+        except OSError:
+            pass  # read-only: key valid until restart (sessions are lost then)
+        return key
+
+
+SECRET_KEY = _secret_key()
+
+# Off by default: DEBUG error pages show settings and local variables to
+# anyone who can reach the robot. Set DJANGO_DEBUG=1 for local development.
+DEBUG = _env_bool('DJANGO_DEBUG', False)
+
+# The robot is reached via changing LAN / VPN addresses, hence '*' by default;
+# restrict with DJANGO_ALLOWED_HOSTS="10.8.0.12,robot.local".
+ALLOWED_HOSTS = [h.strip() for h in os.getenv('DJANGO_ALLOWED_HOSTS', '*').split(',') if h.strip()]
 
 
 # Application definition
@@ -44,10 +81,15 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    # Serves /static/ without DEBUG (runserver only does that with DEBUG=True).
+    'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    # Login gate for every page/endpoint except the e-stop and the login view
+    # (see amr_control/middleware.py).
+    'amr_control.middleware.OperatorLoginRequiredMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
@@ -78,7 +120,7 @@ WSGI_APPLICATION = 'django_project.wsgi.application'
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
+        'NAME': DATA_DIR / 'db.sqlite3',
     }
 }
 
@@ -118,6 +160,11 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/dev/howto/static-files/
 
 STATIC_URL = 'static/'
+STATIC_ROOT = BASE_DIR / 'staticfiles'
+STORAGES = {
+    'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+    'staticfiles': {'BACKEND': 'whitenoise.storage.CompressedStaticFilesStorage'},
+}
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/dev/ref/settings/#default-auto-field
@@ -190,7 +237,9 @@ LOGGING = {
         },
     }
 }
-# ── Auth (operator login gates the config page; other pages stay open) ──────
+# ── Auth: the operator login gates the whole webapp (except the e-stop) ─────
 LOGIN_URL = 'login'
-LOGIN_REDIRECT_URL = 'config'
-LOGOUT_REDIRECT_URL = 'teleop'
+LOGIN_REDIRECT_URL = 'teleop'
+LOGOUT_REDIRECT_URL = 'login'
+# Log in once on the phone, stay logged in for two weeks.
+SESSION_COOKIE_AGE = 14 * 24 * 3600

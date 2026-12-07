@@ -159,8 +159,43 @@ class MQTTClientModuleTests(SimpleTestCase):
         self.assertTrue(ok1)
         self.assertTrue(ok2)
         # Ensure publish called with the right topics
-        calls = [mock.call('t/move', mock.ANY), mock.call('t/goal', mock.ANY)]
+        calls = [mock.call('t/move', mock.ANY), mock.call('t/goal', mock.ANY, qos=1)]
         self.fake_client.publish.assert_has_calls(calls, any_order=True)
+
+    def test_goal_is_map_posestamped_with_unit_quaternion(self):
+        import json, math
+        self.mqtt_module.is_connected = True
+        for yaw in (0.0, math.pi / 2, -2.5, math.pi):
+            self.mqtt_module.send_move_base_goal(1.0, 2.0, yaw)
+            goal = json.loads(self.fake_client.publish.call_args[0][1])
+            self.assertEqual(goal['header']['frame_id'], 'map')
+            q = goal['pose']['orientation']
+            self.assertAlmostEqual(q['x'] ** 2 + q['y'] ** 2 + q['z'] ** 2 + q['w'] ** 2, 1.0)
+            # Round trip through the same yaw extraction the webapp uses for poses.
+            back = math.atan2(2 * (q['w'] * q['z'] + q['x'] * q['y']),
+                              1 - 2 * (q['y'] ** 2 + q['z'] ** 2))
+            self.assertAlmostEqual(math.remainder(back - yaw, 2 * math.pi), 0.0, places=6)
+
+    def test_robot_command_uses_qos1(self):
+        # e-stop / reset / start_mission must survive a lossy link.
+        self.mqtt_module.is_connected = True
+        self.assertTrue(self.mqtt_module.send_robot_command('emergency_stop'))
+        args, kwargs = self.fake_client.publish.call_args
+        self.assertEqual(kwargs.get('qos'), 1)
+        self.assertIn('emergency_stop', args[1])
+
+    def test_robot_alive_follows_periodic_sources(self):
+        m = self.mqtt_module
+        m._last_seen.clear()
+        self.assertFalse(m.robot_alive())
+        # robot_state alone (published on change only) does not prove liveness
+        m._mark_seen('robot_state')
+        self.assertFalse(m.robot_alive())
+        m._mark_seen('odometry')
+        self.assertTrue(m.robot_alive())
+        m._last_seen['odometry'] -= m.ROBOT_LIVE_TIMEOUT_S + 1
+        self.assertFalse(m.robot_alive())
+        self.assertGreater(m.get_data_ages()['odometry'], m.ROBOT_LIVE_TIMEOUT_S)
 
     def test_config_precedence_env(self):
         # Confirm that map config was applied too

@@ -27,6 +27,9 @@ RUN mkdir -p /var/run/mosquitto && chown -R mosquitto:mosquitto /var/run/mosquit
 # Copy project files
 COPY . .
 
+# Static files are served by whitenoise (DEBUG is off in production).
+RUN DISABLE_MQTT=1 DJANGO_SECRET_KEY=build-only python3 manage.py collectstatic --noinput
+
 # Add entrypoint script
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
@@ -37,6 +40,5 @@ EXPOSE 80 8000 1883
 # Optional: define settings module explicitly (manage.py sets it too)
 ENV DJANGO_SETTINGS_MODULE=django_project.settings
 
-# Run Mosquitto broker and Django server via entrypoint
-# For production, consider using gunicorn/uvicorn and proper static handling
+# Django via gunicorn (see entrypoint.sh)
 CMD ["/usr/local/bin/entrypoint.sh"]
