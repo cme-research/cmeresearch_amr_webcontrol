@@ -88,6 +88,28 @@ class ViewTests(TestCase):
                          {'button_type': 'save_pose', 'pose_name': 'Dock'})
         self.assertTrue(RobotPose.objects.filter(name='Dock').exists())
 
+    def test_navigate_to_pose_sends_saved_pose(self):
+        from .models import RobotPose
+        from django_project.mqtt_client import get_map_id
+        pose = RobotPose.objects.create(name='Dock', position_x=1.0, position_y=-2.0,
+                                        orientation_z=1.57, map_id=get_map_id())
+        with mock.patch('amr_control.views.send_move_base_goal', return_value=True) as goal:
+            resp = self.client.post(reverse('handle_button'),
+                                    {'button_type': 'navigate_to_pose', 'pose_id': pose.id})
+        self.assertRedirects(resp, reverse('navigation'))
+        goal.assert_called_once_with(position_x=1.0, position_y=-2.0, orientation_z=1.57)
+
+    def test_navigate_to_pose_refuses_pose_from_other_map(self):
+        from .models import RobotPose
+        pose = RobotPose.objects.create(name='Old', position_x=1.0, position_y=1.0,
+                                        orientation_z=0.0, map_id='some_other_map')
+        with mock.patch('amr_control.views.send_move_base_goal', return_value=True) as goal:
+            resp = self.client.post(reverse('handle_button'),
+                                    {'button_type': 'navigate_to_pose', 'pose_id': pose.id},
+                                    follow=True)
+        goal.assert_not_called()
+        self.assertContains(resp, 'some_other_map')
+
     def test_logs_page_renders(self):
         resp = self.client.get(reverse('logs'))
         self.assertEqual(resp.status_code, 200)
