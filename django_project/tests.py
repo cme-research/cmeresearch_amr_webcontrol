@@ -176,6 +176,27 @@ class MQTTClientModuleTests(SimpleTestCase):
                               1 - 2 * (q['y'] ** 2 + q['z'] ** 2))
             self.assertAlmostEqual(math.remainder(back - yaw, 2 * math.pi), 0.0, places=6)
 
+    def test_robot_command_uses_qos1(self):
+        # e-stop / reset / start_mission must survive a lossy link.
+        self.mqtt_module.is_connected = True
+        self.assertTrue(self.mqtt_module.send_robot_command('emergency_stop'))
+        args, kwargs = self.fake_client.publish.call_args
+        self.assertEqual(kwargs.get('qos'), 1)
+        self.assertIn('emergency_stop', args[1])
+
+    def test_robot_alive_follows_periodic_sources(self):
+        m = self.mqtt_module
+        m._last_seen.clear()
+        self.assertFalse(m.robot_alive())
+        # robot_state alone (published on change only) does not prove liveness
+        m._mark_seen('robot_state')
+        self.assertFalse(m.robot_alive())
+        m._mark_seen('odometry')
+        self.assertTrue(m.robot_alive())
+        m._last_seen['odometry'] -= m.ROBOT_LIVE_TIMEOUT_S + 1
+        self.assertFalse(m.robot_alive())
+        self.assertGreater(m.get_data_ages()['odometry'], m.ROBOT_LIVE_TIMEOUT_S)
+
     def test_config_precedence_env(self):
         # Confirm that map config was applied too
         md = self.mqtt_module.get_map_data()

@@ -15,6 +15,7 @@ urlpatterns = [
     # Action endpoints
     path('handle_button/', views.handle_button, name='handle_button'),
     path('joystick_cmd/',  views.joystick_cmd,  name='joystick_cmd'),
+    path('estop/',         views.estop_view,    name='estop'),
 
     # Streams + data
     path('mqtt_stream/',   views.mqtt_stream_view,    name='mqtt_stream'),
