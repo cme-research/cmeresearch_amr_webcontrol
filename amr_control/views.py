@@ -54,8 +54,22 @@ def _clamp(value, limit):
     return v
 
 def teleop_view(request):
-    """Phone-first teleop page: status mini-row + joystick."""
-    return render(request, 'amr_control/teleop.html', {'active_page': 'teleop'})
+    """Phone-first teleop page: status mini-row + joystick.
+
+    The joystick scales full deflection to the *configured* limits (it used to
+    hard-code 0.4 m/s against a 0.31 m/s server cap, so the outer part of the
+    stick did nothing) and locks the strafe axis on a diff-drive robot.
+    """
+    return render(request, 'amr_control/teleop.html', {
+        'active_page': 'teleop',
+        'joy_limits': {
+            'max_linear_x': _mc.LIMITS.get('max_linear_x', MAX_LINEAR_X),
+            'max_linear_y': (0.0 if _mc.DRIVE_TYPE == 'diff'
+                             else _mc.LIMITS.get('max_linear_y', MAX_LINEAR_Y)),
+            'max_angular_z': _mc.LIMITS.get('max_angular_z', MAX_ANGULAR_Z),
+        },
+        'drive_type': _mc.DRIVE_TYPE,
+    })
 
 
 def mission_view(request):
@@ -174,6 +188,19 @@ def joystick_cmd(request):
     lx = _clamp(payload.get('linear_x', 0.0), _mc.LIMITS.get('max_linear_x', MAX_LINEAR_X))
     ly = _clamp(payload.get('linear_y', 0.0), _mc.LIMITS.get('max_linear_y', MAX_LINEAR_Y))
     az = _clamp(payload.get('angular_z', 0.0), _mc.LIMITS.get('max_angular_z', MAX_ANGULAR_Z))
+    if _mc.DRIVE_TYPE == 'diff':
+        ly = 0.0  # a diff-drive base cannot strafe
+
+    # Out-of-order protection: the browser aborts a superseded request, but an
+    # aborted request may still reach the server *after* the zero sent on
+    # stick release -- the robot would then drive on for up to 0.5 s.
+    # Commands carry (sid, seq); a non-zero command older than the newest one
+    # seen for that page is dropped. Zero is always published.
+    moving = (lx, ly, az) != (0.0, 0.0, 0.0)
+    stale = _is_stale_joystick_command(payload.get('sid'), payload.get('seq'))  # records zeros too
+    if moving and stale:
+        return JsonResponse({'status': 'stale', 'sent': None,
+                             'mqtt_connected': get_connection_status()}, status=200)
 
     ok = send_movement_command(linear_x=lx, linear_y=ly, angular_z=az)
     return JsonResponse({
@@ -206,6 +233,26 @@ def estop_view(request):
         'mqtt_connected': get_connection_status(),
         'robot_alive': robot_alive(),
     }, status=200 if ok else 503)
+
+
+_joy_last_seq = {}          # page session id -> newest seq seen
+_JOY_MAX_SESSIONS = 64
+
+
+def _is_stale_joystick_command(sid, seq):
+    """True if (sid, seq) is older than a command already seen for sid.
+
+    Commands without sid/seq (older clients) are never treated as stale.
+    """
+    if not isinstance(sid, str) or not sid or isinstance(seq, bool) or not isinstance(seq, int):
+        return False
+    last = _joy_last_seq.get(sid)
+    if last is not None and seq <= last:
+        return True
+    if last is None and len(_joy_last_seq) >= _JOY_MAX_SESSIONS:
+        _joy_last_seq.pop(next(iter(_joy_last_seq)))  # forget the oldest page
+    _joy_last_seq[sid] = seq
+    return False
 
 
 def next_pose_name():

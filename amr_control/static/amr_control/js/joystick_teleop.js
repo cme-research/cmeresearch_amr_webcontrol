@@ -12,7 +12,8 @@
 //   6) Auto-disarm after ARM_TIMEOUT_MS without user input.
 //   7) "Aktivieren" gate must be tapped before sticks accept input.
 //   8) AbortController-based request supersession keeps queue depth at 1.
-//   9) Browser-side caps mirror server caps; deadzone kills tremor/drift.
+//   9) Browser caps = configured server caps (rendered into the page);
+//      deadzone kills tremor/drift; diff drive locks the strafe axis.
 //  10) Arming is refused while the robot is offline or in emergency stop
 //      (window.amrStatus, maintained by _base.html from the SSE stream).
 //  11) STOP is the real emergency stop: zero twist here *and* the latching
@@ -28,9 +29,18 @@
     const TICK_MS        = 50;             // 20 Hz publish loop
     const ARM_TIMEOUT_MS = 60 * 1000;      // disarm after 60 s of zero input
     const DEADZONE       = 0.08;           // 8 % of stick radius
-    const MAX_LINEAR_X   = 0.4;            // m/s   -- mirror views.py
-    const MAX_LINEAR_Y   = 0.3;            // m/s
-    const MAX_ANGULAR_Z  = 0.8;            // rad/s
+    // Caps come from the page (data-max-* on the arm bar, rendered from the
+    // configured limits) so full stick deflection == the server cap. These
+    // are only fallbacks.
+    let MAX_LINEAR_X     = 0.31;           // m/s
+    let MAX_LINEAR_Y     = 0.3;            // m/s (0 on a diff-drive robot)
+    let MAX_ANGULAR_Z    = 0.8;            // rad/s
+    let DRIVE_TYPE       = 'mecanum';
+    // Ordering: every command carries this page's id and a rising sequence
+    // number so the server can drop a delayed (aborted) command that arrives
+    // after a newer one.
+    const SID = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    let seq = 0;
     const ERROR_BUDGET   = 3;              // consecutive network errors -> disarm
 
     let armed           = false;
@@ -113,7 +123,7 @@
                 'X-Requested-With': 'XMLHttpRequest',
                 'X-CSRFToken': getCsrfToken(),
             },
-            body: JSON.stringify(twist),
+            body: JSON.stringify(Object.assign({ sid: SID, seq: ++seq }, twist)),
             signal: inflightAbort.signal,
         }).then(function (r) {
             inflightAbort = null;
@@ -145,7 +155,7 @@
                     'X-Requested-With': 'XMLHttpRequest',
                     'X-CSRFToken': getCsrfToken(),
                 },
-                body: JSON.stringify({ linear_x: 0, linear_y: 0, angular_z: 0 }),
+                body: JSON.stringify({ sid: SID, seq: ++seq, linear_x: 0, linear_y: 0, angular_z: 0 }),
                 keepalive: true,
             }).catch(function () { /* silent — best-effort */ });
         } catch (_) { /* noop */ }
@@ -245,14 +255,17 @@
         const accent = (getComputedStyle(document.documentElement)
             .getPropertyValue('--accent-primary') || '#2c5282').trim();
 
-        linJoy = nipplejs.create({
+        const linOpts = {
             zone: linZone,
             mode: 'static',
             position: { left: '50%', top: '50%' },
             color: accent,
             size: 130,
             restJoystick: true,
-        });
+        };
+        // Diff drive cannot strafe: lock the linear stick to forward/back.
+        if (DRIVE_TYPE === 'diff' || MAX_LINEAR_Y <= 0) linOpts.lockY = true;
+        linJoy = nipplejs.create(linOpts);
         angJoy = nipplejs.create({
             zone: angZone,
             mode: 'static',
@@ -360,6 +373,14 @@
         const armBar = armBtn.closest('.joystick-arm-bar');
         const ep = armBar && armBar.getAttribute('data-endpoint');
         if (ep) ENDPOINT = ep;
+        const num = function (attr, fallback) {
+            const v = armBar ? parseFloat(armBar.getAttribute(attr)) : NaN;
+            return (isFinite(v) && v >= 0) ? v : fallback;
+        };
+        MAX_LINEAR_X  = num('data-max-linear-x',  MAX_LINEAR_X);
+        MAX_LINEAR_Y  = num('data-max-linear-y',  MAX_LINEAR_Y);
+        MAX_ANGULAR_Z = num('data-max-angular-z', MAX_ANGULAR_Z);
+        DRIVE_TYPE    = (armBar && armBar.getAttribute('data-drive-type')) || DRIVE_TYPE;
         if (!initJoysticks()) {
             setStatus('Joystick-Init fehlgeschlagen', 'error');
             return;
