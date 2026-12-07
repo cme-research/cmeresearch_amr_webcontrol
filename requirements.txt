@@ -6,3 +6,6 @@ PyYAML>=6.0,<7.0
 # ships no system tzdata, so with USE_TZ=True any aware-datetime render
 # (e.g. a saved pose's created_at) raises ZoneInfoNotFoundError('UTC') -> 500.
 tzdata>=2024.1
+# Production server (threaded: the SSE streams hold one thread each) + static files.
+gunicorn>=23.0,<24.0
+whitenoise>=6.7,<7.0

@@ -273,6 +273,84 @@ class SecurityTests(TestCase):
         proc.terminate.assert_called_once()
 
 
+class JoystickInteractionTests(TestCase):
+    """Configured limits in the page, diff-drive lock, out-of-order drop."""
+
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        from amr_control import views
+        views._joy_last_seq.clear()
+        self.client = Client()
+        self.client.force_login(get_user_model().objects.create_user('joy', 'pw12345'))
+
+    def _post(self, body):
+        import json
+        return self.client.post(reverse('joystick_cmd'), data=json.dumps(body),
+                                content_type='application/json')
+
+    def test_teleop_page_carries_configured_limits(self):
+        from django_project import mqtt_client as mc
+        with mock.patch.dict(mc.LIMITS, {'max_linear_x': 0.25, 'max_angular_z': 0.6}):
+            resp = self.client.get(reverse('teleop'))
+        self.assertContains(resp, 'data-max-linear-x="0.250000"')
+        self.assertContains(resp, 'data-max-angular-z="0.600000"')
+
+    def test_diff_drive_never_strafes(self):
+        from django_project import mqtt_client as mc
+        with mock.patch.object(mc, 'DRIVE_TYPE', 'diff'), \
+             mock.patch('amr_control.views.send_movement_command', return_value=True) as send:
+            page = self.client.get(reverse('teleop'))
+            resp = self._post({'linear_x': 0.1, 'linear_y': 0.2, 'angular_z': 0.0})
+        self.assertContains(page, 'data-max-linear-y="0.000000"')
+        self.assertContains(page, 'data-drive-type="diff"')
+        self.assertEqual(resp.json()['sent']['linear_y'], 0.0)
+        send.assert_called_once_with(linear_x=0.1, linear_y=0.0, angular_z=0.0)
+
+    def test_delayed_older_command_is_dropped_but_zero_always_sent(self):
+        with mock.patch('amr_control.views.send_movement_command', return_value=True) as send:
+            self._post({'sid': 'a', 'seq': 5, 'linear_x': 0.0})          # release (zero)
+            late = self._post({'sid': 'a', 'seq': 4, 'linear_x': 0.2})   # delayed older move
+            zero_again = self._post({'sid': 'a', 'seq': 3, 'linear_x': 0.0})
+            newer = self._post({'sid': 'a', 'seq': 6, 'linear_x': 0.2})
+            other_page = self._post({'sid': 'b', 'seq': 1, 'linear_x': 0.1})
+        self.assertEqual(late.json()['status'], 'stale')
+        self.assertEqual(zero_again.json()['status'], 'success')
+        self.assertEqual(newer.json()['status'], 'success')
+        self.assertEqual(other_page.json()['status'], 'success')
+        sent_x = [c.kwargs['linear_x'] for c in send.call_args_list]
+        self.assertEqual(sent_x, [0.0, 0.0, 0.2, 0.1])
+
+    def test_commands_without_seq_still_work(self):
+        with mock.patch('amr_control.views.send_movement_command', return_value=True) as send:
+            self._post({'linear_x': 0.1})
+            self._post({'linear_x': 0.1})
+        self.assertEqual(send.call_count, 2)
+
+
+class SettingsTests(TestCase):
+    def test_secret_key_generated_and_persisted(self):
+        import importlib, os, tempfile
+        from django_project import settings as st
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.dict(os.environ, {'DJANGO_DATA_DIR': d}, clear=False):
+            os.environ.pop('DJANGO_SECRET_KEY', None)
+            k1 = importlib.reload(st).SECRET_KEY
+            k2 = importlib.reload(st).SECRET_KEY
+            self.assertEqual(k1, k2)
+            self.assertGreater(len(k1), 40)
+            self.assertNotIn('django-insecure', k1)
+            self.assertEqual(st.DATABASES['default']['NAME'].parent.as_posix(), d)
+        importlib.reload(st)
+
+    def test_debug_off_by_default(self):
+        import importlib, os
+        from django_project import settings as st
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('DJANGO_DEBUG', None)
+            self.assertFalse(importlib.reload(st).DEBUG)
+        importlib.reload(st)
+
+
 class ConfigPageTests(TestCase):
     """Phase 2 config page: login gate, render, and save-to-robot.yaml."""
 

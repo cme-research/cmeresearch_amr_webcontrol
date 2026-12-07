@@ -18,9 +18,10 @@ REDIR_PID=$!
 echo "Running Django migrations..."
 python3 manage.py migrate --noinput
 
-# Ensure the shared login account exists. The container's SQLite DB is wiped on
-# every start (no volume), so re-seed it each boot. Credentials are overridable
-# via env; defaults are robot/test for the VPN-internal shared-operator model.
+# Ensure the shared login account exists (and its password matches the env).
+# The SQLite DB lives in DJANGO_DATA_DIR; without a mounted data dir it is lost
+# on container recreation, so the account is (re-)seeded on every boot.
+# Credentials are overridable via env; defaults are robot/test.
 echo "Ensuring web login user..."
 python3 manage.py shell -c "
 import os
@@ -33,6 +34,18 @@ u.set_password(pw); u.is_active = True; u.is_staff = True; u.is_superuser = True
 print('ensured web login user:', name)
 "
 
-# Start Django dev server in the foreground
-echo "Starting Django development server..."
-exec python3 manage.py runserver 0.0.0.0:8000
+if [ -z "${CONFIG_WEB_PASSWORD:-}" ] || [ "${CONFIG_WEB_PASSWORD}" = "test" ]; then
+    echo "WARNING: web login uses the default password - set CONFIG_WEB_PASSWORD in the deployment." >&2
+fi
+
+# Start Django with gunicorn in the foreground.
+# - ONE worker: the MQTT client, the SSE subscriber registry and the live robot
+#   state are in-process globals; several workers would each hold their own.
+# - gthread: every open SSE stream (dashboard tab, log viewer) occupies one
+#   thread for as long as it is open, so allow plenty of them.
+echo "Starting Django (gunicorn)..."
+exec gunicorn django_project.wsgi:application \
+    --bind 0.0.0.0:8000 \
+    --workers 1 --worker-class gthread --threads "${WEB_THREADS:-32}" \
+    --graceful-timeout 5 \
+    --log-level "$(echo "${LOG_LEVEL:-INFO}" | tr 'A-Z' 'a-z')"
