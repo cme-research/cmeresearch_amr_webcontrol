@@ -1,6 +1,7 @@
 import paho.mqtt.client as mqtt
 from queue import Queue, Full, Empty
 import json
+import logging
 import math
 import random
 import os
@@ -61,8 +62,35 @@ def broadcast_message(message):
             except Full:
                 pass
 
+log = logging.getLogger(__name__)
+
 # Global variable to track connection status
 is_connected = False
+
+# Wall-clock time (time.time()) of the last message per robot data source.
+# "mqtt_connected" only says the webapp reaches its *local* broker; whether the
+# robot behind the bridge is alive is only visible from these ages. Odometry
+# (controller, ~50 Hz) and system_stats are periodic, so their age is the
+# robot-liveness signal; robot_state is published on change only.
+_last_seen = {}
+ROBOT_LIVE_TIMEOUT_S = 3.0
+
+
+def _mark_seen(source):
+    _last_seen[source] = time.time()
+
+
+def get_data_ages():
+    """Seconds since the last message per source (None = never received)."""
+    now = time.time()
+    return {k: round(now - t, 1) for k, t in _last_seen.items()}
+
+
+def robot_alive():
+    """True if a periodic robot source (odometry / system_stats) is fresh."""
+    now = time.time()
+    return any(now - _last_seen[k] < ROBOT_LIVE_TIMEOUT_S
+               for k in ('odometry', 'system_stats') if k in _last_seen)
 
 # Topics for sending commands (defaults, can be overridden by app_config.json)
 MOVEMENT_TOPIC = "amr_control/cmd_vel"
@@ -129,7 +157,7 @@ for _ in range(20):
 
 def on_connect(client, userdata, flags, rc):
     global is_connected
-    print("Connected with result code " + str(rc))
+    log.info("MQTT connected (rc=%s)", rc)
     try:
         client.subscribe(SUBSCRIBE_TOPIC)
         client.subscribe(ROBOT_STATE_TOPIC)
@@ -139,13 +167,13 @@ def on_connect(client, userdata, flags, rc):
         for topic in MOTOR_FEEDBACK_TOPICS.values():
             client.subscribe(topic)
     except Exception as e:
-        print(f"Failed to subscribe: {e}")
+        log.error("Failed to subscribe: %s", e)
     is_connected = True
 
 
 def on_disconnect(client, userdata, rc):
     global is_connected
-    print("Disconnected with result code " + str(rc))
+    log.warning("MQTT disconnected (rc=%s)", rc)
     is_connected = False
 
 
@@ -167,7 +195,7 @@ def send_movement_command(linear_x=0.0, linear_y=0.0, angular_z=0.0):
         bool: True if the command was sent successfully, False otherwise
     """
     if not is_connected:
-        print("Cannot send command: MQTT client not connected")
+        log.warning("Cannot send movement command: MQTT client not connected")
         return False
 
     command = {
@@ -184,13 +212,13 @@ def send_movement_command(linear_x=0.0, linear_y=0.0, angular_z=0.0):
     try:
         result = mqtt_client.publish(MOVEMENT_TOPIC, json.dumps(command))
         if result.rc == mqtt.MQTT_ERR_SUCCESS:
-            print(f"Movement command sent: {command}")
+            # debug only: the joystick sends this at 20 Hz.
+            log.debug("Movement command sent: %s", command)
             return True
-        else:
-            print(f"Failed to send movement command: {result}")
-            return False
+        log.error("Failed to send movement command: %s", result)
+        return False
     except Exception as e:
-        print(f"Error sending movement command: {e}")
+        log.error("Error sending movement command: %s", e)
         return False
 
 
@@ -255,19 +283,26 @@ def get_current_robot_state():
 
 
 def send_robot_command(cmd: str) -> bool:
+    """Publish a state-machine command (start_mission / emergency_stop / reset).
+
+    QoS 1 (at least once): these are rare, safety-relevant commands that must
+    survive a lossy WLAN / VPN link -- unlike the 20 Hz joystick stream, where
+    a lost sample is simply superseded by the next one. Whether the robot
+    actually acted is confirmed by its robot_state, not by this return value.
+    """
     if not is_connected:
-        print("Cannot send robot command: MQTT client not connected")
+        log.warning("Cannot send robot command %r: MQTT client not connected", cmd)
         return False
     try:
         payload = json.dumps({"data": cmd})
-        result = mqtt_client.publish(ROBOT_CMD_TOPIC, payload)
+        result = mqtt_client.publish(ROBOT_CMD_TOPIC, payload, qos=1)
         if result.rc == mqtt.MQTT_ERR_SUCCESS:
-            print(f"Robot command sent: {cmd}")
+            log.info("Robot command sent: %s", cmd)
             return True
-        print(f"Failed to send robot command: {result}")
+        log.error("Failed to send robot command %r: %s", cmd, result)
         return False
     except Exception as e:
-        print(f"Error sending robot command: {e}")
+        log.error("Error sending robot command %r: %s", cmd, e)
         return False
 
 
@@ -279,6 +314,7 @@ def on_robot_state_message(client, userdata, msg):
         stamp = data.get("header", {}).get("stamp", {})
         driver_names = data.get("driver_names", [])
         driver_states = data.get("driver_states", [])
+        _mark_seen('robot_state')
         current_robot_state = {
             "state": state,
             "timestamp": stamp,
@@ -292,13 +328,14 @@ def on_robot_state_message(client, userdata, msg):
             "driver_names": driver_names,
             "driver_states": driver_states,
         })
-        print(f"Robot state: {state}, drivers: {list(zip(driver_names, driver_states))}")
+        log.info("Robot state: %s, drivers: %s", state, list(zip(driver_names, driver_states)))
     except json.JSONDecodeError:
-        print("Invalid JSON in robot state message")
+        log.warning("Invalid JSON in robot state message")
 
 
 def on_nav_status_message(client, userdata, msg):
     global current_nav_status, current_nav_feedback
+    _mark_seen('nav_status')
     try:
         data = json.loads(msg.payload.decode())
     except (json.JSONDecodeError, AttributeError):
@@ -323,6 +360,7 @@ def on_nav_status_message(client, userdata, msg):
 
 def on_system_stats_message(client, userdata, msg):
     global current_system_stats
+    _mark_seen('system_stats')
     try:
         current_system_stats = json.loads(msg.payload.decode())
         broadcast_message({"type": "system_stats", "system_stats": current_system_stats})
@@ -334,6 +372,7 @@ def _make_motor_feedback_callback(wheel_name):
     def callback(client, userdata, msg):
         try:
             data = json.loads(msg.payload.decode())
+            _mark_seen('motor_feedback')
             current_motor_feedback[wheel_name] = {
                 "velocity": data.get("current_velocity", 0.0),
                 "position": data.get("current_position", 0),
@@ -389,6 +428,7 @@ def on_message(client, userdata, msg):
     global _last_odom_broadcast
     try:
         data = json.loads(msg.payload.decode())
+        _mark_seen('odometry')
 
         # nav_msgs/Odometry: twist.twist is the body-frame velocity.
         linear_x = data.get("twist", {}).get("twist", {}).get("linear", {}).get("x", 0.0)
@@ -406,7 +446,7 @@ def on_message(client, userdata, msg):
             "angular": {"z": angular_z},
         })
     except json.JSONDecodeError:
-        print("Invalid JSON message received")
+        log.warning("Invalid JSON odometry message")
 
 
 def on_pose_message(client, userdata, msg):
@@ -420,6 +460,7 @@ def on_pose_message(client, userdata, msg):
         data = json.loads(msg.payload.decode())
     except (json.JSONDecodeError, AttributeError):
         return
+    _mark_seen('pose')
     pose = data.get("pose", {})
     position = pose.get("position", {})
     q = pose.get("orientation", {})

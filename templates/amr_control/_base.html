@@ -198,6 +198,10 @@
             .joystick-row { padding: 8px 0; gap: 10px; }
         }
 
+        .estop-nav-btn { font-weight: 700; letter-spacing: .03em; }
+        .state-stale { background-color: #6c757d !important; color: #fff; outline: 2px dashed var(--accent-danger); }
+        .motor-err { background-color: var(--accent-danger); color: #fff; }
+
         {% block extra_css %}{% endblock %}
     </style>
 </head>
@@ -219,6 +223,12 @@
                 <span id="robot-state-badge" class="state-badge state-unknown">unknown</span>
             </div>
             <div class="d-flex align-items-center">
+                <!-- Emergency stop on every page (also logged out): latching e-stop. -->
+                <button type="button" class="btn btn-danger btn-sm me-2 estop-nav-btn" data-estop
+                        title="Emergency stop: stop the robot and latch the e-stop">
+                    <i class="fas fa-hand me-1"></i>E-STOP
+                </button>
+                {% if user.is_authenticated %}
                 <span class="status-indicator status-disconnected" id="connection-status" title="MQTT"></span>
                 <span class="text-light d-none d-md-inline" id="connection-text">Disconnected</span>
                 <div class="dropdown ms-2">
@@ -241,8 +251,13 @@
                     <ul class="dropdown-menu dropdown-menu-end">
                         <li><a class="dropdown-item text-danger" href="#" id="powerMenuShutdown"><i class="fas fa-stop-circle me-2"></i>Shutdown</a></li>
                         <li><a class="dropdown-item"             href="#" id="powerMenuRestart"><i class="fas fa-rotate-right me-2"></i>Restart</a></li>
+                        <li><hr class="dropdown-divider"></li>
+                        <li><form method="post" action="{% url 'logout' %}" class="m-0">{% csrf_token %}
+                            <button type="submit" class="dropdown-item"><i class="fas fa-right-from-bracket me-2"></i>Log out ({{ user.get_username }})</button>
+                        </form></li>
                     </ul>
                 </div>
+                {% endif %}
             </div>
         </div>
     </nav>
@@ -270,9 +285,14 @@
     <div id="estop-banner" class="container mt-2" style="display:none;">
         <div class="alert alert-danger d-flex align-items-center mb-0 py-2" role="alert">
             <i class="fas fa-exclamation-triangle fa-lg me-3"></i>
-            <div><strong>EMERGENCY STOP ACTIVE</strong>
+            <div class="flex-grow-1"><strong>EMERGENCY STOP ACTIVE</strong>
                 <span id="estop-reason" class="ms-2 text-danger-emphasis"></span>
             </div>
+            {% if user.is_authenticated %}
+            <button type="button" class="btn btn-warning btn-sm" id="estop-reset-btn">
+                <i class="fas fa-undo me-1"></i>Reset / clear e-stop
+            </button>
+            {% endif %}
         </div>
     </div>
 
@@ -288,6 +308,11 @@
     <script src="{% static 'amr_control/js/joystick_teleop.js' %}"></script>
 
     <script>
+        // Live data (SSE, versions) needs the operator login; the e-stop does not.
+        const AMR_AUTH = {{ user.is_authenticated|yesno:"true,false" }};
+        // Shared live status, also read by joystick_teleop.js (arming gate).
+        window.amrStatus = { mqtt: false, robotAlive: false, robotState: 'unknown', streamAt: null };
+
         // ── Toast init + shared helpers ──────────────────────────────────
         document.addEventListener('DOMContentLoaded', function () {
             const toastElList = [].slice.call(document.querySelectorAll('.toast'));
@@ -310,14 +335,17 @@
             'moving':        'Moving',
             'emergency_stop': 'EMERGENCY STOP',
         };
+        // Driver states of cmeresearch_stepper_driver >= 0.2.0.
         const MOTOR_STATE_LABEL = {
-            'initialized': 'OK', 'idle': 'Idle',
-            'low_voltage': 'LOW VOLT', 'error': 'ERROR', '': '…',
+            'initialized': 'OK', 'idle': 'Idle', 'connecting': 'Connecting…',
+            'low_voltage': 'LOW VOLT', 'error': 'ERROR', 'disconnected': 'DISCONNECTED',
+            'unknown': '?', '': '…',
         };
         function motorClass(s) {
             if (s === 'initialized') return 'motor-ok';
             if (s === 'idle') return 'motor-idle';
-            if (s === 'low_voltage' || s === 'error') return 'motor-warn';
+            if (s === 'low_voltage') return 'motor-warn';
+            if (s === 'error' || s === 'disconnected') return 'motor-err';
             return 'motor-init';
         }
         function updateMotorGrid(names, states) {
@@ -335,17 +363,35 @@
                 span.textContent = name.replace('_', ' ') + ': ' + (MOTOR_STATE_LABEL[st] || st);
                 motorGrid.appendChild(span);
             });
-            const lowVoltMotors = names.filter((_, i) => states[i] === 'low_voltage');
+            const pretty = (list) => list.map(n => n.replace('_', ' ')).join(', ');
+            const lowVolt = names.filter((_, i) => states[i] === 'low_voltage');
+            const lost    = names.filter((_, i) => states[i] === 'disconnected');
             if (estopReason) {
-                estopReason.textContent = lowVoltMotors.length
-                    ? '— Low voltage on: ' + lowVoltMotors.map(n => n.replace('_', ' ')).join(', ')
-                    : '';
+                const parts = [];
+                if (lowVolt.length) parts.push('Low voltage on: ' + pretty(lowVolt));
+                if (lost.length)    parts.push('Driver disconnected: ' + pretty(lost));
+                estopReason.textContent = parts.length ? '— ' + parts.join('; ') : '';
             }
         }
-        function updateStateBadge(state, driverNames, driverStates) {
+        // The state is only meaningful while the robot is alive: robot_state is
+        // published on change only, so a dead robot would keep showing "Idle".
+        function renderStateBadge() {
             if (!robotStateBadge) return;
-            robotStateBadge.textContent = STATE_LABELS[state] || state;
-            robotStateBadge.className = 'state-badge state-' + (state || 'unknown');
+            const st = window.amrStatus.robotState;
+            if (!window.amrStatus.mqtt || !window.amrStatus.robotAlive) {
+                robotStateBadge.textContent = 'ROBOT OFFLINE';
+                robotStateBadge.className = 'state-badge state-stale';
+                robotStateBadge.title = 'No data from the robot (last known state: ' + (STATE_LABELS[st] || st) + ')';
+                return;
+            }
+            robotStateBadge.textContent = STATE_LABELS[st] || st;
+            robotStateBadge.className = 'state-badge state-' + (st || 'unknown');
+            robotStateBadge.title = '';
+        }
+        function updateStateBadge(state, driverNames, driverStates) {
+            window.amrStatus.robotState = state || 'unknown';
+            if (!robotStateBadge) return;
+            renderStateBadge();
             const resetBtn = document.getElementById('reset-btn');
             if (resetBtn) resetBtn.disabled = (state !== 'emergency_stop');
             const estopBanner = document.getElementById('estop-banner');
@@ -648,11 +694,18 @@
         }
 
         // ── SSE message dispatch ────────────────────────────────────────
-        const eventSource = new EventSource('/mqtt_stream/');
-        eventSource.onmessage = function (event) {
+        // EventSource reconnects by itself after a network drop or a webapp
+        // restart (it used to be close()d on the first error, freezing the
+        // dashboard until a manual reload).
+        const eventSource = AMR_AUTH ? new EventSource('/mqtt_stream/') : null;
+        if (eventSource) eventSource.onmessage = function (event) {
             let d;
             try { d = JSON.parse(event.data); } catch (e) { return; }
+            window.amrStatus.streamAt = Date.now();
+            window.amrStatus.mqtt = (d.mqtt_connected === true);
+            window.amrStatus.robotAlive = (d.robot_alive === true);
             updateConnectionStatus(d.mqtt_connected === true);
+            renderStateBadge();
             if (d.robot_state !== undefined) updateStateBadge(d.robot_state, d.driver_names, d.driver_states);
             if (d.nav_status     !== undefined) updateNavStatus(d.nav_status);
             if (d.nav_feedback   !== undefined) updateNavFeedback(d.nav_feedback);
@@ -669,11 +722,22 @@
                 updateOdometryTile(d);
             }
         };
-        eventSource.onerror = function () {
+        if (eventSource) eventSource.onerror = function () {
+            window.amrStatus.mqtt = false;
+            window.amrStatus.robotAlive = false;
             updateConnectionStatus(false);
-            console.error('SSE error; closing stream.');
-            eventSource.close();
+            renderStateBadge();
+            console.warn('SSE connection lost; the browser reconnects automatically.');
         };
+        // A stream that silently stops delivering also counts as offline.
+        setInterval(function () {
+            const at = window.amrStatus.streamAt;
+            if (AMR_AUTH && (at === null || Date.now() - at > 7000) && window.amrStatus.robotAlive) {
+                window.amrStatus.robotAlive = false;
+                renderStateBadge();
+            }
+        }, 1000);
+        renderStateBadge();
 
         // ── Docker logs (on /logs) ──────────────────────────────────────
         let logsSource = null;
@@ -733,7 +797,8 @@
                     <strong class="me-auto">${ok ? 'Success' : 'Error'}</strong>
                     <button type="button" class="btn-close btn-close-white" data-bs-dismiss="toast" aria-label="Close"></button>
                 </div>
-                <div class="toast-body">${message}</div>`;
+                <div class="toast-body"></div>`;
+            el.querySelector('.toast-body').textContent = message;  // never as HTML
             container.appendChild(el);
             new bootstrap.Toast(el).show();
         }
@@ -814,9 +879,60 @@
                 });
         }
         document.addEventListener('DOMContentLoaded', function () {
+            if (!AMR_AUTH) return;
             loadVersions(false);
             const refresh = document.getElementById('version-refresh');
             if (refresh) refresh.addEventListener('click', (e) => { e.preventDefault(); loadVersions(true); });
+        });
+
+        // ── Emergency stop (every page, also logged out) ────────────────
+        // Sends zero twist + latching emergency_stop, then waits for the robot
+        // to *report* emergency_stop. "Sent" alone is not "stopped".
+        const ESTOP_CONFIRM_MS = 3000;
+        window.amrEstop = function (source) {
+            fetch('{% url "estop" %}', {
+                method: 'POST',
+                headers: { 'X-CSRFToken': getCookie('csrftoken'), 'X-Requested-With': 'XMLHttpRequest' },
+                keepalive: true,
+            })
+            .then(async (r) => {
+                let d = {}; try { d = await r.json(); } catch (e) {}
+                if (!r.ok) { showToast(false, (d.message || 'Emergency stop could NOT be sent') + ' - use the hardware e-stop!'); return; }
+                if (!AMR_AUTH) { showToast(true, 'Emergency stop sent. Log in to see whether the robot confirmed it.'); return; }
+                showToast(true, d.message || 'Emergency stop sent');
+                const t0 = Date.now();
+                const poll = setInterval(function () {
+                    if (window.amrStatus.robotState === 'emergency_stop') {
+                        clearInterval(poll);
+                        showToast(true, 'Robot confirmed EMERGENCY STOP');
+                    } else if (Date.now() - t0 > ESTOP_CONFIRM_MS) {
+                        clearInterval(poll);
+                        showToast(false, 'Robot did NOT confirm the e-stop within 3 s - use the hardware e-stop!');
+                    }
+                }, 100);
+            })
+            .catch(() => showToast(false, 'Emergency stop could NOT be sent (no connection) - use the hardware e-stop!'));
+        };
+        document.querySelectorAll('[data-estop]').forEach(function (btn) {
+            // pointerdown: react on press, not on release.
+            btn.addEventListener('pointerdown', function (e) { e.preventDefault(); window.amrEstop('button'); });
+            btn.addEventListener('keydown', function (e) {
+                if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); window.amrEstop('key'); }
+            });
+        });
+
+        // ── Reset / clear e-stop (banner, every page) ───────────────────
+        const estopResetBtn = document.getElementById('estop-reset-btn');
+        if (estopResetBtn) estopResetBtn.addEventListener('click', function () {
+            if (!confirm('Clear the emergency stop? Make sure the robot\'s surroundings are safe.')) return;
+            const fd = new FormData();
+            fd.set('button_type', 'button3');
+            fetch('{% url "handle_button" %}', {
+                method: 'POST', body: fd,
+                headers: { 'X-CSRFToken': getCookie('csrftoken'), 'X-Requested-With': 'XMLHttpRequest' },
+            })
+            .then(r => r.json()).then(d => showToast(d.status === 'success', d.message))
+            .catch(() => showToast(false, 'Reset could not be sent'));
         });
 
     </script>

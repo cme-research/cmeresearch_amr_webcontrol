@@ -48,6 +48,9 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    # Login gate for every page/endpoint except the e-stop and the login view
+    # (see amr_control/middleware.py).
+    'amr_control.middleware.OperatorLoginRequiredMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
@@ -190,7 +193,9 @@ LOGGING = {
         },
     }
 }
-# ── Auth (operator login gates the config page; other pages stay open) ──────
+# ── Auth: the operator login gates the whole webapp (except the e-stop) ─────
 LOGIN_URL = 'login'
-LOGIN_REDIRECT_URL = 'config'
-LOGOUT_REDIRECT_URL = 'teleop'
+LOGIN_REDIRECT_URL = 'teleop'
+LOGOUT_REDIRECT_URL = 'login'
+# Log in once on the phone, stay logged in for two weeks.
+SESSION_COOKIE_AGE = 14 * 24 * 3600
