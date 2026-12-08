@@ -2,6 +2,7 @@
 page. Phase 2: the webapp can edit robot.yaml; boot-time changes still require a
 container restart (Phase 3 will trigger that from the UI)."""
 import os
+import re
 
 # Same path the runtime config loader uses (mqtt_client). Compose mounts the
 # host robot.yaml here; ROBOT_CONFIG_FILE overrides it (used for local dev).
@@ -59,6 +60,24 @@ def save_config(data):
     text = yaml.safe_dump(data, sort_keys=False, default_flow_style=False)
     with open(ROBOT_CONFIG_PATH, 'w') as f:
         f.write(text)
+
+
+_ROBOT_NAME_RE = re.compile(r'^[a-z0-9][a-z0-9_-]*$')
+
+
+def robot_type(data=None):
+    """Robot type (identity.robot), e.g. 'cmexaiii' or 'cmexamini'.
+
+    The deploy compose names the ROS containers after it
+    (``${ROBOT}-hardware``, ``${ROBOT}-nav``), so this is what the webapp must
+    use to find them. Falls back to $ROBOT, then 'cmexaiii'.
+    """
+    if data is None:
+        data = load_config()
+    for value in (get(data, 'identity.robot'), os.getenv('ROBOT'), 'cmexaiii'):
+        if isinstance(value, str) and _ROBOT_NAME_RE.match(value.strip()):
+            return value.strip()
+    return 'cmexaiii'
 
 
 def get(data, dotted, default=None):

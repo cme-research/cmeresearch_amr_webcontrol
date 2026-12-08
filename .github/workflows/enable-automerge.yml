@@ -1,0 +1,37 @@
+name: Enable auto-merge
+
+# Turns on GitHub's native auto-merge for maintainer PRs. GitHub then merges
+# the PR (merge commit) as soon as the checks required by the "CI required"
+# ruleset are green -- no polling workflow, and it also works for PRs whose
+# CI already ran while they were drafts (ready_for_review).
+#
+# Token: auto-merge merges *as the account that enabled it*. A merge made by
+# GITHUB_TOKEN does not trigger other workflows, so a promotion into `jazzy`
+# would start neither release-please nor the docker build. Hence a PAT
+# (AUTOMERGE_TOKEN, else RELEASE_PLEASE_TOKEN) when the repo has one;
+# GITHUB_TOKEN is the fallback for repos without push-triggered releases.
+#
+# Author allowlist: cme-research only; external contributor PRs are never
+# auto-merged.
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+    branches: [jazzy, jazzy_dev]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  enable:
+    if: >-
+      github.event.pull_request.user.login == 'cme-research' &&
+      !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enable auto-merge (merge commit)
+        env:
+          GH_TOKEN: ${{ secrets.AUTOMERGE_TOKEN || secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: gh pr merge --auto --merge "$PR_URL"
