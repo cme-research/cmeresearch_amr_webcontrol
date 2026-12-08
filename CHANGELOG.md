@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.8.0](https://github.com/cme-research/cmeresearch_amr_webcontrol/compare/jazzy-v0.7.0...jazzy-v0.8.0) (2026-12-08)
+
+
+### Neue Features
+
+* **webapp:** production server, persistent data, configured joystick limits ([e60f707](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/e60f707b89f6b5287c57c36f35416213612af8f6))
+* **webapp:** production server, persistent data, configured joystick limits ([6175e75](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/6175e7568834b42062272220459e12d50663b500))
+
+
+### Bug Fixes
+
+* **navigation:** send goal as map PoseStamped with a real quaternion ([837c294](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/837c29433f5f660ff40174c4cd1075c2b41cfbd1))
+* **navigation:** send goal as map PoseStamped with a real quaternion ([e31780b](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/e31780b1c4b51373799acec732ddc8c6309f3d06))
+* **safety:** login + CSRF for all controls, real e-stop, stream reconnect ([67d8247](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/67d8247a926f9c9d397e07277e7d8ffe0b34621b))
+* **safety:** login + CSRF for all controls, real e-stop, stream reconnect ([06ee150](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/06ee15078281f042c6a528380eea5c30615e336d))
+
 ## [0.7.0](https://github.com/cme-research/cmeresearch_amr_webcontrol/compare/jazzy-v0.6.0...jazzy-v0.7.0) (2026-07-21)
 
 
