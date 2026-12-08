@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.1](https://github.com/cme-research/cmeresearch_amr_webcontrol/compare/jazzy-v0.8.0...jazzy-v0.8.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* derive ROS container names from the robot type ([64e4eb6](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/64e4eb6d1975417c0c524bc879cc21202f3bf801))
+* derive ROS container names from the robot type ([00a68de](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/00a68de2ec54ae5fc40cf92096d2d3c5f6e9d06c))
+
 ## [0.8.0](https://github.com/cme-research/cmeresearch_amr_webcontrol/compare/jazzy-v0.7.0...jazzy-v0.8.0) (2026-12-08)
 
 
