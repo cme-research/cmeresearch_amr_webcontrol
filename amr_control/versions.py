@@ -19,14 +19,23 @@ import subprocess
 import threading
 import time
 
-# (service key, container name). Container names are fixed by the deploy
-# compose files in cmexa_install. nav may be absent (opt-in profile).
-SERVICE_CONTAINERS = (
-    ('webapp', 'cmexa-webapp'),
-    ('hardware', 'cmexaiii-hardware'),
-    ('nav', 'cmexaiii-nav'),
-    ('brickd', 'cmexa-brickd'),
-)
+def service_containers(robot=None):
+    """(service key, container name) pairs as named by the cmexa_install compose.
+
+    The ROS containers are named after the robot type (``${ROBOT}-hardware``,
+    ``${ROBOT}-nav``); they used to be hard-coded to cmexaiii, so a cmexamini
+    showed hardware and nav as down. nav may be absent (opt-in profile).
+    """
+    if robot is None:
+        from django_project.robot_config import robot_type
+        robot = robot_type()
+    return (
+        ('webapp', 'cmexa-webapp'),
+        ('hardware', f'{robot}-hardware'),
+        ('nav', f'{robot}-nav'),
+        ('brickd', 'cmexa-brickd'),
+    )
+
 
 # Versions only change on a redeploy, so a short cache keeps page loads from
 # spawning a `docker inspect` per service every time.
@@ -137,7 +146,7 @@ def get_service_versions(force=False):
         if not force and cached is not None and (now - _cache['at']) < _CACHE_TTL_SEC:
             return cached
 
-    data = [dict(service=key, **_inspect(name)) for key, name in SERVICE_CONTAINERS]
+    data = [dict(service=key, **_inspect(name)) for key, name in service_containers()]
 
     with _lock:
         _cache['at'] = time.time()

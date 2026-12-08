@@ -373,6 +373,48 @@ class SettingsTests(TestCase):
         importlib.reload(st)
 
 
+class ContainerNameTests(TestCase):
+    """ROS container names follow identity.robot (compose: ${ROBOT}-hardware)."""
+
+    def _yaml(self, text):
+        import os, tempfile
+        from django_project import robot_config as rc
+        f = tempfile.NamedTemporaryFile('w', suffix='.yaml', delete=False)
+        f.write(text); f.close()
+        self.addCleanup(os.unlink, f.name)
+        old = rc.ROBOT_CONFIG_PATH
+        rc.ROBOT_CONFIG_PATH = f.name
+        self.addCleanup(setattr, rc, 'ROBOT_CONFIG_PATH', old)
+
+    def test_versions_use_robot_type(self):
+        from amr_control import versions
+        self._yaml("identity: {robot: cmexamini, instance: cmexamini-001}\n")
+        names = dict(versions.service_containers())
+        self.assertEqual(names['hardware'], 'cmexamini-hardware')
+        self.assertEqual(names['nav'], 'cmexamini-nav')
+        self.assertEqual(names['webapp'], 'cmexa-webapp')
+
+    def test_robot_type_fallbacks(self):
+        import os
+        from django_project import robot_config as rc
+        self._yaml("identity: {robot: 'bad name; rm'}\n")
+        with mock.patch.dict(os.environ, {'ROBOT': 'cmexamini'}):
+            self.assertEqual(rc.robot_type(), 'cmexamini')
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('ROBOT', None)
+            self.assertEqual(rc.robot_type(), 'cmexaiii')
+
+    def test_log_container_follows_robot_yaml(self):
+        from django_project import mqtt_client as m
+        cfg = {'mqtt': {}, 'topics': {}, 'limits': {}, 'velocities': {}, 'map': {},
+               'docker_log_container': 'cmexaiii-hardware'}
+        m._apply_robot_yaml_data(cfg, {'identity': {'robot': 'cmexamini', 'instance': 'cmexamini-007'}})
+        self.assertEqual(cfg['docker_log_container'], 'cmexamini-hardware')
+        m._apply_robot_yaml_data(cfg, {'identity': {'robot': 'cmexamini'},
+                                       'control': {'docker_log_container': 'custom'}})
+        self.assertEqual(cfg['docker_log_container'], 'custom')
+
+
 class ConfigPageTests(TestCase):
     """Phase 2 config page: login gate, render, and save-to-robot.yaml."""
 

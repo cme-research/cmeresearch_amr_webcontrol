@@ -545,6 +545,12 @@ def _apply_robot_yaml_data(cfg, data):
     and apply mqtt/control/map overrides (robot.yaml wins where it sets a value)."""
     identity = data.get('identity', {}) or {}
     instance = str(identity.get('instance') or '').strip()
+    robot = str(identity.get('robot') or '').strip()
+    if robot:
+        # The deploy names the hardware container ${ROBOT}-hardware; without
+        # this, an instance with no app_config.<instance>.json tailed the
+        # cmexaiii container. control.docker_log_container (below) still wins.
+        cfg['docker_log_container'] = f'{robot}-hardware'
     if instance:
         t = _topics_for_instance(instance)
         cfg['mqtt']['subscribe_topic'] = t.pop('subscribe_topic')
