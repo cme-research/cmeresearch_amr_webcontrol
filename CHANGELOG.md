@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.9.0](https://github.com/cme-research/cmeresearch_amr_webcontrol/compare/jazzy-v0.8.1...jazzy-v0.9.0) (2026-12-11)
+
+
+### Neue Features
+
+* **navigation:** promote save and load maps to jazzy ([719cb0b](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/719cb0b1e72a43a4ecb7d350473ebea1899e8dc6))
+* **navigation:** save and load maps ([b08f932](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/b08f9322ae0fd7a6b6d2a8015823cd6a011bd480))
+* **navigation:** save and load maps ([6757e46](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/6757e46d98d8913b56fa136b46aa3dfaedb29761))
+
 ## [0.8.1](https://github.com/cme-research/cmeresearch_amr_webcontrol/compare/jazzy-v0.8.0...jazzy-v0.8.1) (2026-12-08)
 
 
