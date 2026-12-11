@@ -95,12 +95,46 @@
     </div>
 </div>
 
+<div class="card mt-3" id="maps-card" data-status-url="{% url 'maps_status' %}" data-save-id="{{ map_save_id }}">
+    <div class="card-header"><i class="fas fa-layer-group me-2"></i>Maps</div>
+    <div class="card-body">
+        <p class="mb-2">Current map: <span id="maps-current" class="badge bg-secondary">…</span></p>
+        <p id="maps-result" class="small mb-3" hidden></p>
+        <form method="post" action="{% url 'map_save' %}" class="row g-3 mb-4" id="maps-save-form">
+            {% csrf_token %}
+            <div class="col-md-8">
+                <input type="text" class="form-control" name="map_name" placeholder="Map name, e.g. hall_1" aria-label="Map name"
+                       maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*" title="Letters, digits, - and _" required>
+            </div>
+            <div class="col-md-4">
+                <button type="submit" class="btn btn-success w-100" id="maps-save-btn" disabled>
+                    <i class="fas fa-save me-2"></i>Save map
+                </button>
+            </div>
+        </form>
+        <h5 class="mb-1">Saved maps</h5>
+        <p class="small text-muted mb-2">Place the robot where the map was started, facing the same way, before loading it.
+            Navigation restarts; a map that has not been saved is lost.</p>
+        <form method="post" action="{% url 'map_load' %}" id="maps-load-form">
+            {% csrf_token %}
+            <input type="hidden" name="map_name">
+            <ul class="list-group mb-3" id="maps-list"></ul>
+        </form>
+        <form method="post" action="{% url 'map_new' %}" id="maps-new-form">
+            {% csrf_token %}
+            <button type="submit" class="btn btn-outline-secondary btn-sm" id="maps-new-btn" disabled>
+                <i class="fas fa-plus me-1"></i>Start new map
+            </button>
+        </form>
+    </div>
+</div>
+
 <div class="card mt-3">
     <div class="card-header"><i class="fas fa-map-pin me-2"></i>Pose Management</div>
     <div class="card-body">
         <h5 class="mb-1">Save Current Position</h5>
         <p class="small text-muted mb-2">Saves the robot's current pose on map
-            <span class="badge bg-secondary">{{ map_id }}</span>. Leave the name empty to use the suggestion.</p>
+            <span class="badge bg-secondary">{{ map_id|default:"unknown" }}</span>. Leave the name empty to use the suggestion.</p>
         <form method="post" action="{% url 'handle_button' %}" class="row g-3 mb-4">
             {% csrf_token %}
             <div class="col-md-8">
@@ -150,4 +184,5 @@
 
 {% block extra_js %}
 <script src="{% static 'amr_control/js/slam_map.js' %}"></script>
+<script src="{% static 'amr_control/js/maps.js' %}"></script>
 {% endblock %}

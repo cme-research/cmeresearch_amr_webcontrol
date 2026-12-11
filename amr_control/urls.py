@@ -24,6 +24,12 @@ urlpatterns = [
     path('get_map/',       views.get_map_view,        name='get_map'),
     path('map_image/',     views.map_image,           name='map_image'),
 
+    # Maps
+    path('maps/status/', views.maps_status, name='maps_status'),
+    path('maps/save/',   views.map_save,    name='map_save'),
+    path('maps/load/',   views.map_load,    name='map_load'),
+    path('maps/new/',    views.map_new,     name='map_new'),
+
     # Power management
     path('shutdown/', views.shutdown_pi, name='shutdown_pi'),
     path('restart/',  views.restart_pi,  name='restart_pi'),
