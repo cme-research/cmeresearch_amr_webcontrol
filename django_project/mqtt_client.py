@@ -101,6 +101,8 @@ ROBOT_CMD_TOPIC = "robot_cmd"
 NAV_STATUS_TOPIC = "navigation/status"
 SYSTEM_STATS_TOPIC = "system/stats"
 POSE_TOPIC = "base/robot_pose"
+MAP_COMMAND_TOPIC = "map/command"
+MAP_STATUS_TOPIC = "map/status"
 MOTOR_FEEDBACK_TOPICS = {
     "front_left": "base/front_left/feedback",
     "front_right": "base/front_right/feedback",
@@ -113,6 +115,14 @@ current_pose = {
     "position": {"x": 0.0, "y": 0.0},
     "orientation": {"z": 0.0}
 }
+
+# Measured body velocity (odometry), to tell whether the robot stands still.
+current_velocity = {"x": 0.0, "y": 0.0, "z": 0.0}
+
+# Latest status of the robot's map_manager node (nav container), None = never
+# received. Published every 2 s, so an old one means nav is not running.
+current_map_status = None
+MAP_STATUS_TIMEOUT_S = 6.0
 
 current_nav_status = "idle"
 # Live NavigateToPose feedback (all zero unless navigating).
@@ -164,6 +174,7 @@ def on_connect(client, userdata, flags, rc):
         client.subscribe(NAV_STATUS_TOPIC)
         client.subscribe(SYSTEM_STATS_TOPIC)
         client.subscribe(POSE_TOPIC)
+        client.subscribe(MAP_STATUS_TOPIC)
         for topic in MOTOR_FEEDBACK_TOPICS.values():
             client.subscribe(topic)
     except Exception as e:
@@ -429,7 +440,7 @@ def on_message(client, userdata, msg):
     # Provides the *measured* velocity twist from nav_msgs/Odometry (NOT
     # cmd_vel). The Position tile is driven separately by on_pose_message
     # (map-frame pose), because odometry is in the drifting odom frame.
-    global _last_odom_broadcast
+    global _last_odom_broadcast, current_velocity
     try:
         data = json.loads(msg.payload.decode())
         _mark_seen('odometry')
@@ -438,6 +449,8 @@ def on_message(client, userdata, msg):
         linear_x = data.get("twist", {}).get("twist", {}).get("linear", {}).get("x", 0.0)
         linear_y = data.get("twist", {}).get("twist", {}).get("linear", {}).get("y", 0.0)
         angular_z = data.get("twist", {}).get("twist", {}).get("angular", {}).get("z", 0.0)
+
+        current_velocity = {"x": linear_x, "y": linear_y, "z": angular_z}
 
         # Throttle the SSE broadcast to ~10 Hz to avoid flooding the queue.
         now = time.time()
@@ -451,6 +464,61 @@ def on_message(client, userdata, msg):
         })
     except json.JSONDecodeError:
         log.warning("Invalid JSON odometry message")
+
+
+def on_map_status_message(client, userdata, msg):
+    """Status of the robot's map_manager (JSON inside a std_msgs/String)."""
+    global current_map_status
+    try:
+        status = json.loads(json.loads(msg.payload.decode())["data"])
+        if not isinstance(status, dict):
+            raise ValueError("not an object")
+        status["maps"] = [m for m in status.get("maps") or []
+                          if isinstance(m, dict) and isinstance(m.get("name"), str)]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        log.warning("Invalid map status message")
+        return
+    current_map_status = status
+    _mark_seen('map_status')
+
+
+def get_map_status():
+    """The robot's map status, or None if there is no current one."""
+    seen = _last_seen.get('map_status')
+    if current_map_status is None or seen is None \
+            or time.time() - seen > MAP_STATUS_TIMEOUT_S:
+        return None
+    return current_map_status
+
+
+def forget_map_status():
+    """Drop the status (nav is being restarted) until a new one arrives."""
+    _last_seen.pop('map_status', None)
+
+
+def robot_standing_still():
+    """True only if fresh odometry says so and no navigation is running."""
+    seen = _last_seen.get('odometry')
+    if seen is None or time.time() - seen > ROBOT_LIVE_TIMEOUT_S:
+        return False
+    return (current_nav_status != "navigating"
+            and abs(current_velocity["x"]) < 0.01
+            and abs(current_velocity["y"]) < 0.01
+            and abs(current_velocity["z"]) < 0.02)
+
+
+def send_map_save(name, command_id):
+    """Ask the robot to save the map being recorded under name."""
+    if not is_connected:
+        return False
+    command = json.dumps({"id": command_id, "action": "save", "name": name})
+    try:
+        result = mqtt_client.publish(
+            MAP_COMMAND_TOPIC, json.dumps({"data": command}), qos=1)
+        return result.rc == mqtt.MQTT_ERR_SUCCESS
+    except Exception as e:
+        log.error("Error sending map command: %s", e)
+        return False
 
 
 def on_pose_message(client, userdata, msg):
@@ -777,6 +845,11 @@ ROBOT_CMD_TOPIC = _app_conf['topics']['robot_cmd']
 NAV_STATUS_TOPIC = _app_conf['topics'].get('nav_status', NAV_STATUS_TOPIC)
 SYSTEM_STATS_TOPIC = _app_conf['topics'].get('system_stats', SYSTEM_STATS_TOPIC)
 POSE_TOPIC = _app_conf['topics'].get('robot_pose', POSE_TOPIC)
+# The map topics sit next to robot_cmd (cmeresearch/<instance>/...).
+_map_base = ROBOT_CMD_TOPIC.rpartition('/')[0]
+_map_base = f"{_map_base}/map" if _map_base else "map"
+MAP_COMMAND_TOPIC = _app_conf['topics'].get('map_command', f"{_map_base}/command")
+MAP_STATUS_TOPIC = _app_conf['topics'].get('map_status', f"{_map_base}/status")
 _prefix = _app_conf['topics'].get('motor_feedback_prefix', 'base')
 # Wheel set is config-driven: mecanum exposes 4, a 2-motor diff base exposes its
 # driven wheels only. The dashboard renders whatever wheels the backend exposes.
@@ -794,6 +867,8 @@ mqtt_client.message_callback_add(SYSTEM_STATS_TOPIC, on_system_stats_message)
 mqtt_client.message_callback_add(POSE_TOPIC, on_pose_message)
 for _wheel, _topic in MOTOR_FEEDBACK_TOPICS.items():
     mqtt_client.message_callback_add(_topic, _make_motor_feedback_callback(_wheel))
+
+mqtt_client.message_callback_add(MAP_STATUS_TOPIC, on_map_status_message)
 
 # Expose velocity defaults + robot-shape config for views/templates.
 VELOCITY_DEFAULTS = _app_conf.get('velocities', {})
@@ -819,8 +894,30 @@ MAP_ID = map_conf.get('map_id', 'default')
 
 
 def get_map_id():
-    """Return the configured id of the map poses are saved against."""
-    return MAP_ID
+    """Return the id of the map poses belong to right now, or None if unknown.
+
+    The robot reports it (a saved map's name, or the mapping session). Robots
+    without map_manager never do; there the configured id is used as before.
+    """
+    if current_map_status is None:
+        return MAP_ID
+    status = get_map_status()
+    return (status or {}).get("map_id") or None
+
+
+def pose_fits_current_map(pose_map_id):
+    """True if a pose saved on pose_map_id is valid on the robot's current map."""
+    current = get_map_id()
+    if current is None:
+        return False
+    if current_map_status is None:
+        return not pose_map_id or pose_map_id == current
+    if pose_map_id == current:
+        return True
+    # A pose saved while this map was being recorded: same origin.
+    session = next((m.get("session") for m in current_map_status["maps"]
+                    if m["name"] == current), None)
+    return bool(pose_map_id) and pose_map_id == session
 
 
 def reload_runtime_config():

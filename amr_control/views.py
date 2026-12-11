@@ -12,7 +12,10 @@ from django.http import StreamingHttpResponse
 from django.views.decorators.http import require_POST, require_GET
 import subprocess
 import shutil
+import threading
+import uuid
 import os
+import re
 
 
 def is_ajax(request):
@@ -85,6 +88,8 @@ def navigation_view(request):
         'saved_poses': saved_poses,
         'suggested_pose_name': next_pose_name(),
         'map_id': get_map_id(),
+        # The save just requested, so the page can show its result once.
+        'map_save_id': request.session.pop('map_save_id', ''),
     })
 
 
@@ -283,6 +288,10 @@ def save_current_pose(request, pose_name):
     # to, plus an automatic created_at timestamp (model default).
     current_pose = get_current_pose()
     map_id = get_map_id()
+    if map_id is None:
+        messages.error(request, "Pose not saved: navigation is not running, "
+                                "so the robot's position on the map is unknown.")
+        return redirect('navigation')
 
     try:
         # Create a new RobotPose object
@@ -321,10 +330,13 @@ def navigate_to_pose(request, pose_id):
 
         # A pose is only meaningful on the map it was recorded on.
         current_map = get_map_id()
-        if pose.map_id and pose.map_id != current_map:
+        if current_map is None:
+            messages.error(request, "Not sent: navigation is not running.")
+            return redirect('navigation')
+        if not _mc.pose_fits_current_map(pose.map_id):
             messages.error(
                 request,
-                f"Pose '{pose.name}' was saved on map '{pose.map_id}', "
+                f"Pose '{pose.name}' was saved on map '{pose.map_id or 'unknown'}', "
                 f"but the robot is on map '{current_map}' - not sent.")
             return redirect('navigation')
 
@@ -761,12 +773,7 @@ def config_apply(request):
     robot = rc.get(rc.load_config(), 'identity.robot', 'cmexaiii')
     try:
         # 1. robot.yaml -> generated .compose.env + rendered bridge.conf
-        r = subprocess.run(
-            ['python3', 'scripts/render_config.py', '--config', 'robot.yaml',
-             '--emit-env', '.compose.env', '--render-bridge'],
-            cwd=DEPLOY_DIR, env=_docker_env(), capture_output=True, text=True, timeout=60)
-        if r.returncode != 0:
-            raise RuntimeError(f"render_config: {(r.stderr or r.stdout).strip()[:300]}")
+        _render_compose_env()
 
         # 2. recreate the affected containers with the new env. --no-deps keeps
         #    it off the webapp (this request) and brickd. mosquitto picks up the
@@ -789,3 +796,131 @@ def config_apply(request):
         _audit(request.user, 'apply', f'error: {e}')
         messages.error(request, f"Apply failed: {e}")
     return redirect('config')
+
+
+# ── Maps: save the one being recorded, load a saved one ─────────────────────
+# Saving is done by the robot's map_manager node (over MQTT). Loading changes
+# robot.yaml and restarts only the nav container, the same way Apply does.
+_MAP_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')   # as in map_manager
+_map_switch_lock = threading.Lock()
+
+
+@login_required
+@require_GET
+def maps_status(request):
+    """Current map and saved maps, polled by the navigation page."""
+    status = _mc.get_map_status()
+    return JsonResponse({'available': status is not None, **(status or {})})
+
+
+@login_required
+@require_POST
+def map_save(request):
+    """Ask the robot to save the map it is recording."""
+    name = (request.POST.get('map_name') or '').strip()
+    command_id = uuid.uuid4().hex
+    status = _mc.get_map_status()
+    if status is None:
+        messages.error(request, "Map not saved: navigation is not running.")
+    elif status.get('mode') != 'mapping':
+        messages.error(request, "Only a map that is being recorded can be saved.")
+    elif not _MAP_NAME_RE.fullmatch(name):
+        messages.error(request, "Use only letters, digits, - and _ in the map name.")
+    elif name in [m['name'] for m in status['maps']]:
+        messages.error(request, f"A map named '{name}' already exists. Choose another name.")
+    elif RobotPose.objects.filter(map_id=name).exists():
+        messages.error(request, f"There are saved poses for an earlier map '{name}'. "
+                                "Choose another name.")
+    elif _mc.send_map_save(name, command_id):
+        request.session['map_save_id'] = command_id
+        messages.info(request, f"Saving map '{name}'…")
+    else:
+        messages.error(request, "Map not saved: no MQTT connection.")
+    return redirect('navigation')
+
+
+@login_required
+@require_POST
+def map_load(request):
+    """Switch to localization on a saved map."""
+    name = (request.POST.get('map_name') or '').strip()
+    status = _mc.get_map_status()
+    if status is None:
+        messages.error(request, "Map not loaded: navigation is not running.")
+    elif name not in [m['name'] for m in status['maps']] or not _MAP_NAME_RE.fullmatch(name):
+        messages.error(request, "Map not loaded: the robot has no such map.")
+    else:
+        _switch_map(request, 'localization', name)
+    return redirect('navigation')
+
+
+@login_required
+@require_POST
+def map_new(request):
+    """Start recording a new map."""
+    _switch_map(request, 'mapping', None)
+    return redirect('navigation')
+
+
+def _switch_map(request, mode, name):
+    """Write mode/map to robot.yaml and restart the nav container with it."""
+    if not _apply_available():
+        messages.error(request, "Maps cannot be switched here (deploy dir not mounted).")
+        return
+    if not _mc.robot_standing_still():
+        messages.error(request, "Stop the robot first. Maps can only be switched while "
+                                "it stands still and reports its speed.")
+        return
+    if not _map_switch_lock.acquire(blocking=False):
+        messages.error(request, "Another map is already being loaded.")
+        return
+    action = f'map {mode} {name or ""}'.strip()
+    old = new = None
+    try:
+        # The file itself, not load_config(): that falls back to a cmexaiii
+        # skeleton, which must never be written over a robot's real config.
+        with open(rc.ROBOT_CONFIG_PATH) as f:
+            old = f.read()
+        cfg = rc.load_config()
+        robot = rc.robot_type(cfg)
+        rc.set_(cfg, 'ros.nav_launch', f'{robot}_nav_{mode}.launch.py')
+        if name:
+            rc.set_(cfg, 'ros.nav_map', name)
+        rc.save_config(cfg)
+        new = True
+        _render_compose_env()
+        if name:
+            with open(os.path.join(DEPLOY_DIR, '.compose.env')) as f:
+                if f'NAV_MAP={name}' not in f.read().splitlines():
+                    raise RuntimeError("the robot's cmexa_install is too old to load maps")
+        _mc.forget_map_status()
+        r = _compose('--profile', 'nav', 'up', '-d', '--no-deps', '--force-recreate', 'nav')
+        if r.returncode != 0:
+            raise RuntimeError(f"compose up nav: {(r.stderr or '').strip()[-400:]}")
+    except Exception as e:
+        if new:
+            # Don't let a later deploy pick up a switch that failed.
+            try:
+                with open(rc.ROBOT_CONFIG_PATH, 'w') as f:
+                    f.write(old)
+                _render_compose_env()
+            except Exception as e2:
+                print(f"map switch: could not restore the config: {e2}")
+        _audit(request.user, action, f'error: {e}')
+        messages.error(request, f"Map not switched: {e}")
+    else:
+        _audit(request.user, action, 'ok')
+        messages.success(request, (f"Loading map '{name}'" if name else "Starting a new map")
+                         + " - navigation is restarting, this takes about 30 seconds.")
+    finally:
+        _map_switch_lock.release()
+
+
+def _render_compose_env():
+    """robot.yaml -> generated .compose.env + rendered bridge.conf."""
+    r = subprocess.run(
+        ['python3', 'scripts/render_config.py', '--config', 'robot.yaml',
+         '--emit-env', '.compose.env', '--render-bridge'],
+        cwd=DEPLOY_DIR, env=_docker_env(), capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError(f"render_config: {(r.stderr or r.stdout).strip()[:300]}")

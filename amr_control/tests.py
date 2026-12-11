@@ -517,3 +517,251 @@ class ConfigApplyTests(TestCase):
         self.client.force_login(self.user)
         self.client.post(reverse('config'), {'control__limits__max_linear_x': '0.22'})
         self.assertAlmostEqual(m.LIMITS.get('max_linear_x'), 0.22)
+
+
+class MapTests(TestCase):
+    """Saving and loading maps, and keeping poses on the map they belong to."""
+
+    STATUS = {
+        'mode': 'mapping', 'map_id': 'mapping-1', 'map_name': '', 'map_available': True,
+        'saving': False, 'last_result': None,
+        'maps': [{'name': 'hall', 'saved_at': '2026-12-10T12:00:00', 'session': 'mapping-0'}],
+    }
+
+    def setUp(self):
+        import os
+        import shutil
+        import tempfile
+        from django.contrib.auth import get_user_model
+        from amr_control import views
+        from django_project import mqtt_client as mc
+        from django_project import robot_config as rc
+        self.os, self.mc = os, mc
+        self.user = get_user_model().objects.create_user(username='mapper', password='pw12345')
+        self.client.force_login(self.user)
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.yaml = os.path.join(self.dir, 'robot.yaml')
+        with open(self.yaml, 'w') as f:
+            f.write("identity: {robot: cmexamini}\n"
+                    "ros: {domain_id: 13, nav_launch: cmexamini_nav_mapping.launch.py}\n")
+        for target, name, value in (
+                (rc, 'ROBOT_CONFIG_PATH', self.yaml), (views, 'DEPLOY_DIR', self.dir),
+                (views, 'AUDIT_LOG', os.path.join(self.dir, 'audit.log')),
+                (mc, 'current_map_status', None), (mc, '_last_seen', {}),
+                (mc, 'current_nav_status', 'idle'),
+                (mc, 'current_velocity', {'x': 0.0, 'y': 0.0, 'z': 0.0})):
+            p = mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.calls = []
+        self.compose_rc, self.env_map = 0, None
+        p = mock.patch('amr_control.views.subprocess.run', side_effect=self._run)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _run(self, cmd, **kwargs):
+        self.calls.append(cmd)
+        if 'scripts/render_config.py' in cmd:
+            import yaml
+            with open(self.yaml) as f:
+                name = self.env_map or yaml.safe_load(f)['ros'].get('nav_map', '')
+            with open(self.os.path.join(self.dir, '.compose.env'), 'w') as f:
+                f.write(f'ROBOT=cmexamini\nNAV_MAP={name}\n')
+            return mock.Mock(returncode=0, stdout='', stderr='')
+        return mock.Mock(returncode=self.compose_rc, stdout='', stderr='boom')
+
+    def _status(self, **changes):
+        import json
+        payload = json.dumps({'data': json.dumps({**self.STATUS, **changes})}).encode()
+        self.mc.on_map_status_message(None, None, mock.Mock(payload=payload))
+
+    def _standing(self):
+        import time
+        self.mc._last_seen['odometry'] = time.time()
+
+    def _config(self):
+        import yaml
+        with open(self.yaml) as f:
+            return yaml.safe_load(f)
+
+    def _post(self, url, **data):
+        return self.client.post(reverse(url), data, follow=True)
+
+    def _age_status(self):
+        self.mc._last_seen['map_status'] -= 60
+
+    # status
+    def test_status_endpoint(self):
+        self.assertEqual(self.client.get(reverse('maps_status')).json(), {'available': False})
+        self._status()
+        data = self.client.get(reverse('maps_status')).json()
+        self.assertTrue(data['available'])
+        self.assertEqual(data['maps'][0]['name'], 'hall')
+        self._age_status()
+        self.assertEqual(self.client.get(reverse('maps_status')).json(), {'available': False})
+
+    def test_bad_status_is_ignored(self):
+        for payload in (b'x', b'{}', b'{"data": "x"}', b'{"data": "[]"}', b'{"data": 3}', b'[]'):
+            self.mc.on_map_status_message(None, None, mock.Mock(payload=payload))
+        self.assertIsNone(self.mc.get_map_status())
+
+    def test_endpoints_need_login_and_post(self):
+        for url in ('map_save', 'map_load', 'map_new'):
+            self.assertEqual(self.client.get(reverse(url)).status_code, 405)
+        self.client.logout()
+        for url in ('map_save', 'map_load', 'map_new'):
+            self.assertIn('/accounts/login/', self.client.post(reverse(url)).url)
+        self.assertEqual(self.client.get(reverse('maps_status')).status_code, 302)
+
+    def test_page_has_maps_card(self):
+        resp = self.client.get(reverse('navigation'))
+        self.assertContains(resp, 'maps-card')
+        self.assertContains(resp, 'maps.js')
+
+    # save
+    def test_save_sends_command(self):
+        self._status()
+        with mock.patch('django_project.mqtt_client.send_map_save', return_value=True) as send:
+            resp = self._post('map_save', map_name='hall_2')
+        name, command_id = send.call_args.args
+        self.assertEqual(name, 'hall_2')
+        # The page shows the result of this save, once.
+        self.assertContains(resp, f'data-save-id="{command_id}"')
+        self.assertContains(self.client.get(reverse('navigation')), 'data-save-id=""')
+
+    def test_save_payload(self):
+        import json
+        with mock.patch.object(self.mc, 'is_connected', True), \
+                mock.patch.object(self.mc.mqtt_client, 'publish',
+                                  return_value=mock.Mock(rc=0)) as publish:
+            self.assertTrue(self.mc.send_map_save('hall_2', 'abc'))
+        topic, payload = publish.call_args.args
+        self.assertTrue(topic.endswith('/map/command'), topic)
+        self.assertEqual(json.loads(json.loads(payload)['data']),
+                         {'id': 'abc', 'action': 'save', 'name': 'hall_2'})
+
+    def test_save_refused(self):
+        from .models import RobotPose
+        RobotPose.objects.create(name='P', position_x=0, position_y=0, orientation_z=0,
+                                 map_id='deleted_map')
+        with mock.patch('django_project.mqtt_client.send_map_save') as send:
+            self._post('map_save', map_name='x')          # nav not running
+            self._status()
+            for name in ('', '../x', 'a b', 'hall', 'deleted_map'):
+                self._post('map_save', map_name=name)
+            self._status(mode='localization')
+            self._post('map_save', map_name='x')
+        send.assert_not_called()
+
+    # load
+    def test_load_switches_config_and_restarts_only_nav(self):
+        self._status()
+        self._standing()
+        resp = self._post('map_load', map_name='hall')
+        self.assertContains(resp, 'navigation is restarting')
+        ros = self._config()['ros']
+        self.assertEqual(ros['nav_launch'], 'cmexamini_nav_localization.launch.py')
+        self.assertEqual(ros['nav_map'], 'hall')
+        self.assertEqual(ros['domain_id'], 13)
+        compose = [c for c in self.calls if 'compose' in c]
+        self.assertEqual(len(compose), 1)
+        self.assertEqual(compose[0][-6:],
+                         ['nav', 'up', '-d', '--no-deps', '--force-recreate', 'nav'])
+        # The status of the old container must not be taken for the new one's.
+        self.assertIsNone(self.mc.get_map_status())
+
+    def test_new_map_switches_to_mapping(self):
+        self._status(mode='localization', map_name='hall', map_id='hall')
+        self._standing()
+        self._post('map_new')
+        self.assertEqual(self._config()['ros']['nav_launch'],
+                         'cmexamini_nav_mapping.launch.py')
+
+    def _assert_not_switched(self):
+        self.assertEqual(self._config()['ros'],
+                         {'domain_id': 13, 'nav_launch': 'cmexamini_nav_mapping.launch.py'})
+
+    def test_load_unknown_map_refused(self):
+        self._status()
+        self._standing()
+        for name in ('', 'other', '../hall'):
+            self._post('map_load', map_name=name)
+        self.assertEqual(self.calls, [])
+        self._assert_not_switched()
+
+    def test_switch_refused_unless_standing_still(self):
+        self._status()
+        self._post('map_load', map_name='hall')     # no odometry at all
+        self._standing()
+        self.mc.current_velocity['z'] = 0.3
+        self._post('map_load', map_name='hall')
+        self._post('map_new')
+        self.mc.current_velocity['z'] = 0.0
+        self.mc.current_nav_status = 'navigating'
+        self._post('map_load', map_name='hall')
+        self.assertEqual(self.calls, [])
+        self._assert_not_switched()
+
+    def test_failed_restart_restores_config(self):
+        self._status()
+        self._standing()
+        self.compose_rc = 1
+        resp = self._post('map_load', map_name='hall')
+        self.assertContains(resp, 'boom')
+        self._assert_not_switched()
+
+    def test_old_cmexa_install_does_not_load_the_wrong_map(self):
+        self._status()
+        self._standing()
+        self.env_map = 'something_else'
+        self._post('map_load', map_name='hall')
+        self.assertFalse([c for c in self.calls if 'compose' in c])
+        self._assert_not_switched()
+
+    def test_missing_robot_yaml_is_not_replaced(self):
+        self._status()
+        self._standing()
+        self.os.unlink(self.yaml)
+        self._post('map_load', map_name='hall')
+        self.assertFalse(self.os.path.exists(self.yaml))
+
+    # poses
+    def _navigate(self, map_id):
+        from .models import RobotPose
+        pose = RobotPose.objects.create(name='P', position_x=1, position_y=1,
+                                        orientation_z=0, map_id=map_id)
+        with mock.patch('amr_control.views.send_move_base_goal', return_value=True) as goal:
+            self._post('handle_button', button_type='navigate_to_pose', pose_id=pose.id)
+        return goal.called
+
+    def test_pose_only_usable_on_its_map(self):
+        self._status(mode='localization', map_name='hall', map_id='hall')
+        self.assertTrue(self._navigate('hall'))
+        self.assertTrue(self._navigate('mapping-0'))     # recorded while mapping hall
+        for other in ('mapping-1', 'default', '', 'hall_2'):
+            self.assertFalse(self._navigate(other), other)
+
+    def test_pose_of_earlier_mapping_session_refused(self):
+        self._status()
+        self.assertTrue(self._navigate('mapping-1'))
+        self.assertFalse(self._navigate('mapping-0'))
+        self.assertFalse(self._navigate('hall'))
+
+    def test_poses_blocked_while_nav_restarts(self):
+        from .models import RobotPose
+        self._status(mode='localization', map_name='hall', map_id='hall')
+        self._age_status()
+        self.assertFalse(self._navigate('hall'))
+        before = RobotPose.objects.count()
+        self._post('handle_button', button_type='save_pose', pose_name='Q')
+        self.assertEqual(RobotPose.objects.count(), before)
+
+    def test_missing_map_file_blocks_poses(self):
+        self._status(mode='localization', map_name='hall', map_id=None)
+        self.assertFalse(self._navigate('hall'))
+
+    def test_robot_without_map_manager_works_as_before(self):
+        self.assertTrue(self._navigate('default'))
+        self.assertTrue(self._navigate(''))
+        self.assertFalse(self._navigate('hall'))
