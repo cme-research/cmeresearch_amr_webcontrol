@@ -102,15 +102,22 @@
         <p id="maps-result" class="small mb-3" hidden></p>
         <form method="post" action="{% url 'map_save' %}" class="row g-3 mb-4" id="maps-save-form">
             {% csrf_token %}
-            <div class="col-md-8">
+            <div class="col-12">
                 <input type="text" class="form-control" name="map_name" placeholder="Map name, e.g. hall_1" aria-label="Map name"
                        maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*" title="Letters, digits, - and _" required>
             </div>
-            <div class="col-md-4">
+            <div class="col-sm-6">
                 <button type="submit" class="btn btn-success w-100" id="maps-save-btn" disabled>
                     <i class="fas fa-save me-2"></i>Save map
                 </button>
             </div>
+            <div class="col-sm-6">
+                <button type="submit" name="then" value="navigate" class="btn btn-primary w-100" id="maps-navigate-btn" disabled>
+                    <i class="fas fa-location-arrow me-2"></i>Save &amp; navigate
+                </button>
+            </div>
+            <p class="small text-muted mt-2 mb-0">Save &amp; navigate ends mapping and continues on the saved map from where the
+                robot is now. Don't move the robot until navigation is back.</p>
         </form>
         <h5 class="mb-1">Saved maps</h5>
         <p class="small text-muted mb-2">Place the robot where the map was started, facing the same way, before loading it.

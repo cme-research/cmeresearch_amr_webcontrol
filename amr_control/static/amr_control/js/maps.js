@@ -6,9 +6,10 @@
   if (!card) return;
   const el = (id) => document.getElementById(id);
   const current = el('maps-current'), result = el('maps-result'), list = el('maps-list');
-  const saveBtn = el('maps-save-btn'), newBtn = el('maps-new-btn');
+  const saveBtn = el('maps-save-btn'), navBtn = el('maps-navigate-btn'), newBtn = el('maps-new-btn');
   const loadForm = el('maps-load-form');
   let status = { available: false };
+  let busy = false;      // save & navigate is running, the page reloads after it
   let shown = null;      // last rendered list, to leave the DOM alone between changes
 
   function emptyRow(text) {
@@ -48,8 +49,10 @@
   function render() {
     const mapping = status.available && status.mode === 'mapping';
     current.textContent = !status.available ? 'navigation is not running'
-      : mapping ? 'recording a new map' : (status.map_id || `${status.map_name} (file missing)`);
+      : status.locating ? `${status.map_name}: locating the robot…`
+      : mapping ? 'recording a new map' : (status.map_id || `${status.map_name} (not usable)`);
     saveBtn.disabled = !mapping || !status.map_available || status.saving;
+    navBtn.disabled = saveBtn.disabled;
     newBtn.disabled = !status.available;
     renderList();
 
@@ -58,6 +61,10 @@
       result.hidden = false;
       result.className = 'small mb-3 text-muted';
       result.textContent = 'Saving map…';
+    } else if (last && !last.ok && status.mode === 'localization') {
+      result.hidden = false;
+      result.className = 'small mb-3 text-danger';
+      result.textContent = last.message;
     } else if (last && card.dataset.saveId && last.id === card.dataset.saveId) {
       result.hidden = false;
       result.className = 'small mb-3 ' + (last.ok ? 'text-success' : 'text-danger');
@@ -80,7 +87,24 @@
     if (!confirm(`Start a new map? Navigation restarts.${warning()}`)) e.preventDefault();
   });
 
+  el('maps-save-form').addEventListener('submit', (e) => {
+    if (e.submitter !== navBtn) return;
+    if (!confirm('Save the map, stop mapping and navigate on it? Navigation restarts. Don\'t move the robot meanwhile.')) {
+      e.preventDefault();
+      return;
+    }
+    // After the form data was collected: a disabled button is not submitted.
+    setTimeout(() => {
+      saveBtn.disabled = navBtn.disabled = newBtn.disabled = true;
+      busy = true;
+      result.hidden = false;
+      result.className = 'small mb-3 text-muted';
+      result.textContent = 'Saving the map and restarting navigation…';
+    });
+  });
+
   async function poll() {
+    if (busy) return;
     try {
       const resp = await fetch(card.dataset.statusUrl, { headers: { Accept: 'application/json' } });
       if (!resp.ok || resp.redirected) throw new Error(resp.status);
@@ -88,7 +112,7 @@
     } catch (e) {
       status = { available: false };
     }
-    render();
+    if (!busy) render();
     setTimeout(poll, 2000);
   }
   poll();
