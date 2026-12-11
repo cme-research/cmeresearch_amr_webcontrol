@@ -816,8 +816,13 @@ def maps_status(request):
 @login_required
 @require_POST
 def map_save(request):
-    """Ask the robot to save the map it is recording."""
+    """Save the map being recorded; with then=navigate, go on to use it.
+
+    "Save & navigate" switches to localization on the new map, starting from
+    where the robot is now (map_manager hands the position over).
+    """
     name = (request.POST.get('map_name') or '').strip()
+    navigate = request.POST.get('then') == 'navigate'
     command_id = uuid.uuid4().hex
     status = _mc.get_map_status()
     if status is None:
@@ -831,12 +836,47 @@ def map_save(request):
     elif RobotPose.objects.filter(map_id=name).exists():
         messages.error(request, f"There are saved poses for an earlier map '{name}'. "
                                 "Choose another name.")
+    elif navigate and not _mc.robot_standing_still():
+        messages.error(request, "Map not saved: stop the robot first.")
+    elif navigate:
+        _save_and_navigate(request, name, command_id)
     elif _mc.send_map_save(name, command_id):
         request.session['map_save_id'] = command_id
         messages.info(request, f"Saving map '{name}'…")
     else:
         messages.error(request, "Map not saved: no MQTT connection.")
     return redirect('navigation')
+
+
+MAP_SAVE_WAIT_S = 70   # map_manager itself gives up after 60 s
+
+
+def _save_and_navigate(request, name, command_id):
+    if not _mc.send_map_save(name, command_id, navigate=True):
+        messages.error(request, "Map not saved: no MQTT connection.")
+        return
+    result = _wait_for_map_result(command_id)
+    if result is None:
+        messages.error(request, "Map not saved: the robot did not answer.")
+    elif not result.get('ok'):
+        messages.error(request, str(result.get('message') or "Map not saved."))
+    elif not result.get('start_pose'):
+        messages.warning(request, f"Map '{name}' is saved, but the robot's position is "
+                                  "unknown. Put it where the map was started and load the map.")
+    else:
+        messages.success(request, f"Map '{name}' saved.")
+        _switch_map(request, 'localization', name)
+
+
+def _wait_for_map_result(command_id):
+    """The robot's result for a map command, or None if none arrives."""
+    deadline = time.monotonic() + MAP_SAVE_WAIT_S
+    while time.monotonic() < deadline:
+        result = (_mc.get_map_status() or {}).get('last_result') or {}
+        if result.get('id') == command_id:
+            return result
+        time.sleep(0.2)
+    return None
 
 
 @login_required
