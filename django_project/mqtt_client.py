@@ -507,11 +507,15 @@ def robot_standing_still():
             and abs(current_velocity["z"]) < 0.02)
 
 
-def send_map_save(name, command_id):
-    """Ask the robot to save the map being recorded under name."""
+def send_map_save(name, command_id, navigate=False):
+    """Ask the robot to save the map being recorded under name.
+
+    With navigate it also keeps its position for starting on that map next.
+    """
     if not is_connected:
         return False
-    command = json.dumps({"id": command_id, "action": "save", "name": name})
+    command = json.dumps({"id": command_id, "action": "save", "name": name,
+                          "navigate": navigate})
     try:
         result = mqtt_client.publish(
             MAP_COMMAND_TOPIC, json.dumps({"data": command}), qos=1)
