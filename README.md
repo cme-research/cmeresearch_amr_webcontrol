@@ -270,7 +270,8 @@ Key paths relative to repo root:
 
 
 ## License
-Add your project’s license here.
+GPL-3.0-only, see [LICENSE](LICENSE). The bundled nipplejs
+(`amr_control/static/amr_control/vendor/`) is MIT, see its license file there.
 
 
 ## MQTT Reboot Listener (standalone)
