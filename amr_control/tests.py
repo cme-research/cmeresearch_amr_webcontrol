@@ -639,7 +639,7 @@ class MapTests(TestCase):
         topic, payload = publish.call_args.args
         self.assertTrue(topic.endswith('/map/command'), topic)
         self.assertEqual(json.loads(json.loads(payload)['data']),
-                         {'id': 'abc', 'action': 'save', 'name': 'hall_2'})
+                         {'id': 'abc', 'action': 'save', 'name': 'hall_2', 'navigate': False})
 
     def test_save_refused(self):
         from .models import RobotPose
@@ -653,6 +653,48 @@ class MapTests(TestCase):
             self._status(mode='localization')
             self._post('map_save', map_name='x')
         send.assert_not_called()
+
+    # save & navigate
+    def _save_and_navigate(self, result, name='hall_2'):
+        def send(name, command_id, navigate=False):
+            self.sent = (name, navigate)
+            if result is not None:
+                self._status(last_result={'id': command_id, 'name': name, **result})
+            return True
+        self.sent = None
+        with mock.patch('django_project.mqtt_client.send_map_save', side_effect=send), \
+                mock.patch('amr_control.views.MAP_SAVE_WAIT_S', 0.3):
+            return self._post('map_save', map_name=name, then='navigate')
+
+    def test_save_and_navigate(self):
+        self._status()
+        self._standing()
+        resp = self._save_and_navigate({'ok': True, 'start_pose': True})
+        self.assertEqual(self.sent, ('hall_2', True))
+        self.assertContains(resp, 'navigation is restarting')
+        ros = self._config()['ros']
+        self.assertEqual(ros['nav_map'], 'hall_2')
+        self.assertEqual(ros['nav_launch'], 'cmexamini_nav_localization.launch.py')
+
+    def test_save_and_navigate_stays_mapping_if_anything_is_missing(self):
+        self._status()
+        self._standing()
+        for result in (None, {'ok': False, 'message': 'disk full'},
+                       {'ok': True, 'start_pose': False}, {'ok': True}):
+            self._save_and_navigate(result)
+            self.assertIsNotNone(self.sent)
+        # The result of another save is not ours.
+        self._status(last_result={'id': 'other', 'ok': True, 'start_pose': True})
+        self._save_and_navigate(None)
+        self.assertEqual(self.calls, [])
+        self._assert_not_switched()
+
+    def test_save_and_navigate_needs_a_standing_robot(self):
+        self._status()
+        self._standing()
+        self.mc.current_velocity['x'] = 0.2
+        self._save_and_navigate({'ok': True, 'start_pose': True})
+        self.assertIsNone(self.sent)
 
     # load
     def test_load_switches_config_and_restarts_only_nav(self):
