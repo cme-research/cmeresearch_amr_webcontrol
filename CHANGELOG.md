@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.10.0](https://github.com/cme-research/cmeresearch_amr_webcontrol/compare/jazzy-v0.9.0...jazzy-v0.10.0) (2026-12-18)
+
+
+### Neue Features
+
+* **navigation:** add Save & navigate ([8df9ce2](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/8df9ce2f6d8f3ae3cd0ca19cde90d6c11feb1cd3))
+* **navigation:** add Save & navigate ([c8959cc](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/c8959cc1eb3eb041d7779dbe55d0918a8f257b3c))
+* promote Save & navigate to jazzy ([715a7e5](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/715a7e581b74c4356378d75c0a8263b756d5ac7b))
+
+
+### Dokumentation
+
+* state the license in the README ([4253033](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/42530331b096fe4211df046755bbe436d57a84d2))
+* state the license in the README ([203e113](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/203e1136142fa4c0ee7ef7535b68f89f7e6bbcef))
+
 ## [0.9.0](https://github.com/cme-research/cmeresearch_amr_webcontrol/compare/jazzy-v0.8.1...jazzy-v0.9.0) (2026-12-11)
 
 
