@@ -78,8 +78,8 @@
 ### Neue Features
 
 * **config:** make Robot type a dropdown (cmexamini/cmexaiii) ([8b4790f](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/8b4790f920e386c5fc0ee7d317fee5c31ab9dce1))
-* **config:** robot/test login + Robot type dropdown ([41d6a5a](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/41d6a5a6febe0ad938c583dc6a04b43a72c0f45d))
-* **config:** seed robot/test login user on container boot ([6e98c4b](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/6e98c4b8751d8ae758f5bf2403d5f55aebc453da))
+* **config:** login for the config page + Robot type dropdown ([41d6a5a](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/41d6a5a6febe0ad938c583dc6a04b43a72c0f45d))
+* **config:** seed the config-page login user on container boot (replaced in 0.11.0 by a per-robot password set by deploy.sh) ([6e98c4b](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/6e98c4b8751d8ae758f5bf2403d5f55aebc453da))
 * promote config-page fixes + centered badge to jazzy ([31793e0](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/31793e0d8f70f9955015a0d360c4fa22ac0a5b11))
 * promote config-page fixes to jazzy ([f791b5c](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/f791b5c9a0354e177301a10fcb00ffb1dede66cd))
 
