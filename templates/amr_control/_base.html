@@ -287,6 +287,8 @@
             <i class="fas fa-exclamation-triangle fa-lg me-3"></i>
             <div class="flex-grow-1"><strong>EMERGENCY STOP ACTIVE</strong>
                 <span id="estop-reason" class="ms-2 text-danger-emphasis"></span>
+                <small class="d-block">Software stop, not a safety function. Reset is
+                    accepted only while the robot is standing still.</small>
             </div>
             {% if user.is_authenticated %}
             <button type="button" class="btn btn-warning btn-sm" id="estop-reset-btn">
@@ -404,6 +406,10 @@
         if (missionForm) {
             missionForm.addEventListener('submit', function (e) {
                 e.preventDefault();
+                if (e.submitter && e.submitter.value === 'button3') {
+                    window.amrResetEstop();
+                    return;
+                }
                 const formData = new FormData(missionForm);
                 if (e.submitter) formData.set(e.submitter.name, e.submitter.value);
                 fetch(missionForm.action, {
@@ -921,9 +927,14 @@
             });
         });
 
-        // ── Reset / clear e-stop (banner, every page) ───────────────────
-        const estopResetBtn = document.getElementById('estop-reset-btn');
-        if (estopResetBtn) estopResetBtn.addEventListener('click', function () {
+        // ── Reset / clear e-stop (banner and mission page) ──────────────
+        // Login required. sm_robot refuses the reset while the robot is still
+        // moving; the request does not wait for that. Like the e-stop, watch
+        // the robot_state the robot reports and say so if it stays latched.
+        const RESET_CONFIRM_MS = 3000;
+        const RESET_REFUSED_MSG = 'Robot did NOT clear the e-stop: it accepts a reset only '
+            + 'while it is standing still. Wait until all wheels have stopped and try again.';
+        window.amrResetEstop = function () {
             if (!confirm('Clear the emergency stop? Make sure the robot\'s surroundings are safe.')) return;
             const fd = new FormData();
             fd.set('button_type', 'button3');
@@ -931,9 +942,28 @@
                 method: 'POST', body: fd,
                 headers: { 'X-CSRFToken': getCookie('csrftoken'), 'X-Requested-With': 'XMLHttpRequest' },
             })
-            .then(r => r.json()).then(d => showToast(d.status === 'success', d.message))
+            .then(async (r) => {
+                let d = {}; try { d = await r.json(); } catch (e) {}
+                if (!r.ok || d.status !== 'success') {
+                    showToast(false, d.message || 'Reset could not be sent');
+                    return;
+                }
+                showToast(true, d.message || 'Reset sent');
+                const t0 = Date.now();
+                const poll = setInterval(function () {
+                    if (window.amrStatus.robotState !== 'emergency_stop') {
+                        clearInterval(poll);
+                        showToast(true, 'Robot cleared the e-stop');
+                    } else if (Date.now() - t0 > RESET_CONFIRM_MS) {
+                        clearInterval(poll);
+                        showToast(false, RESET_REFUSED_MSG);
+                    }
+                }, 100);
+            })
             .catch(() => showToast(false, 'Reset could not be sent'));
-        });
+        };
+        const estopResetBtn = document.getElementById('estop-reset-btn');
+        if (estopResetBtn) estopResetBtn.addEventListener('click', window.amrResetEstop);
 
     </script>
     {# extra_js holds page-specific script tags and MUST stay outside the inline script above (a nested script tag breaks the whole block). #}

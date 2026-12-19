@@ -150,6 +150,7 @@ def button1_action(request):
 def button2_action(request):
     """Send emergency_stop command to the robot state machine via MQTT."""
     success = send_robot_command("emergency_stop")
+    _audit(request.user, 'e_stop', 'sent' if success else 'not sent (MQTT not connected)')
     message = "Emergency stop sent" if success else "Failed to send emergency_stop command"
     status = "success" if success else "error"
     if is_ajax(request):
@@ -161,10 +162,26 @@ def button2_action(request):
     return redirect('button_page')
 
 
+RESET_SENT_MESSAGE = ('Reset sent - the robot clears the e-stop only while it is standing '
+                      'still, watch the state badge')
+
+
 def button3_action(request):
-    """Send reset command to clear emergency stop and return to idle via MQTT."""
+    """Send reset command to clear emergency stop and return to idle via MQTT.
+
+    Only for a logged-in operator (the login middleware already enforces it;
+    checked here again because clearing an e-stop must never be anonymous).
+    sm_robot refuses the reset while the robot is moving; the request does
+    not wait for that, the page watches the robot_state the robot reports.
+    """
+    if not getattr(request.user, 'is_authenticated', False):
+        _audit(request.user, 'e_stop_reset', 'refused: not logged in')
+        return JsonResponse(
+            {'status': 'error', 'message': 'Login required', 'login_required': True},
+            status=401)
     success = send_robot_command("reset")
-    message = "Reset sent" if success else "Failed to send reset command"
+    _audit(request.user, 'e_stop_reset', 'sent' if success else 'not sent (MQTT not connected)')
+    message = RESET_SENT_MESSAGE if success else "Failed to send reset command"
     status = "success" if success else "error"
     if is_ajax(request):
         return JsonResponse({'status': status, 'message': message})
@@ -231,6 +248,7 @@ def estop_view(request):
     zero_ok = send_movement_command(linear_x=0.0, linear_y=0.0, angular_z=0.0)
     estop_ok = send_robot_command("emergency_stop")
     ok = zero_ok and estop_ok
+    _audit(request.user, 'e_stop', 'sent' if ok else 'not sent (MQTT not connected)')
     return JsonResponse({
         'status': 'success' if ok else 'error',
         'message': ('Emergency stop sent - waiting for the robot to confirm'
@@ -733,6 +751,10 @@ def _docker_env():
 
 
 def _audit(user, action, result):
+    """Append ``time, user, action, result`` to the audit log (never raises).
+
+    Used for config apply/maps and for the e-stop and its reset.
+    """
     try:
         from django.utils import timezone
         who = user.get_username() if getattr(user, 'is_authenticated', False) else 'anonymous'
