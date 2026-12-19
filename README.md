@@ -112,7 +112,7 @@ generates a random password into `secrets/webapp.env` in the deploy dir (mode
 cmexa_install `docs/operations.md`. `deploy.sh --reset-web-password` makes a
 new one.
 
-`deploy.sh` then runs `python manage.py set_web_password` in the container.
+`deploy.sh` then runs `python3 manage.py set_web_password` in the container (the image has no `python`).
 The command sets the password of `CONFIG_WEB_USER` from `CONFIG_WEB_PASSWORD`
 (at least 12 characters), creates the user as superuser if it is missing, and
 disables the old built-in default password of any other user (robots deployed

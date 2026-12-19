@@ -32,7 +32,7 @@ class Command(BaseCommand):
         elif user_model.objects.filter(username=name).exists():
             self.stderr.write(
                 f"ERROR: user {name} exists but is no superuser; its password is not "
-                "changed at start. Set it with: python manage.py set_web_password")
+                "changed at start. Set it with: python3 manage.py set_web_password")
         else:
             user_model.objects.create_superuser(username=name, password=password)
             self.stdout.write(f"web login: created superuser {name}")

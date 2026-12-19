@@ -3,7 +3,7 @@
 Run by cmexa_install's deploy.sh when it has just created the secret (or on
 --reset-web-password):
 
-    docker exec cmexa-webapp python manage.py set_web_password
+    docker exec cmexa-webapp python3 manage.py set_web_password
 
 Creates the user as superuser if it is missing. Other users that still have
 the old well-known default password get an unusable password, so the old
