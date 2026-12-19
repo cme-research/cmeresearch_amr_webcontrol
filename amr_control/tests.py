@@ -3,12 +3,28 @@ from django.urls import reverse
 from unittest import mock
 
 
+def _isolate_audit_log(test):
+    """Point views.AUDIT_LOG at a temp file for this test; return its path."""
+    import os
+    import shutil
+    import tempfile
+    from amr_control import views
+    d = tempfile.mkdtemp()
+    test.addCleanup(shutil.rmtree, d)
+    path = os.path.join(d, 'audit.log')
+    patcher = mock.patch.object(views, 'AUDIT_LOG', path)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    return path
+
+
 class ViewTests(TestCase):
     def setUp(self):
         from django.contrib.auth import get_user_model
         self.client = Client()
         self.user = get_user_model().objects.create_user(username='viewer', password='pw12345')
         self.client.force_login(self.user)
+        _isolate_audit_log(self)
 
     def test_root_page_renders(self):
         resp = self.client.get(reverse('teleop'))
@@ -198,6 +214,7 @@ class SecurityTests(TestCase):
     def setUp(self):
         from django.contrib.auth import get_user_model
         self.user = get_user_model().objects.create_user(username='op', password='pw12345')
+        _isolate_audit_log(self)
 
     def _csrf_client(self, login=False):
         """Client that enforces CSRF like a browser; returns (client, token)."""
@@ -293,6 +310,121 @@ class SecurityTests(TestCase):
         self.assertNotIn('mosquitto', args)
         self.assertEqual(args[args.index('--tail') + 1], '1000')
         proc.terminate.assert_called_once()
+
+
+class EstopResetAuditTests(TestCase):
+    """E-stop and reset are audited with the user; reset needs a login."""
+
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        self.user = get_user_model().objects.create_user(username='alice', password='pw12345')
+        self.audit = _isolate_audit_log(self)
+
+    def _audit_lines(self):
+        try:
+            with open(self.audit) as f:
+                return [line.rstrip('\n').split('\t') for line in f]
+        except FileNotFoundError:
+            return []
+
+    def _csrf_client(self, login):
+        c = Client(enforce_csrf_checks=True)
+        if login:
+            c.force_login(self.user)
+        c.get(reverse('login'))
+        return c, c.cookies['csrftoken'].value
+
+    def test_reset_without_login_is_refused_and_not_sent(self):
+        c, token = self._csrf_client(login=False)
+        with mock.patch('amr_control.views.send_robot_command') as cmd:
+            resp = c.post(reverse('handle_button'), data={'button_type': 'button3'},
+                          HTTP_X_CSRFTOKEN=token, HTTP_X_REQUESTED_WITH='XMLHttpRequest')
+        self.assertEqual(resp.status_code, 401)
+        cmd.assert_not_called()
+
+    def test_reset_view_checks_login_itself(self):
+        # Defence in depth: even without the login middleware no anonymous reset.
+        from django.contrib.auth.models import AnonymousUser
+        from django.test import RequestFactory
+        from amr_control import views
+        request = RequestFactory().post('/handle_button/', {'button_type': 'button3'})
+        request.user = AnonymousUser()
+        with mock.patch('amr_control.views.send_robot_command') as cmd:
+            resp = views.button3_action(request)
+        self.assertEqual(resp.status_code, 401)
+        cmd.assert_not_called()
+        self.assertEqual(self._audit_lines()[-1][1:],
+                         ['anonymous', 'e_stop_reset', 'refused: not logged in'])
+
+    def test_reset_is_audited_with_the_user(self):
+        c, token = self._csrf_client(login=True)
+        with mock.patch('amr_control.views.send_robot_command', return_value=True) as cmd:
+            resp = c.post(reverse('handle_button'), data={'button_type': 'button3'},
+                          HTTP_X_CSRFTOKEN=token, HTTP_X_REQUESTED_WITH='XMLHttpRequest')
+        self.assertEqual(resp.status_code, 200)
+        cmd.assert_called_once_with('reset')
+        self.assertIn('standing still', resp.json()['message'])
+        self.assertEqual(self._audit_lines()[-1][1:], ['alice', 'e_stop_reset', 'sent'])
+
+    def test_failed_reset_is_audited(self):
+        c, token = self._csrf_client(login=True)
+        with mock.patch('amr_control.views.send_robot_command', return_value=False):
+            c.post(reverse('handle_button'), data={'button_type': 'button3'},
+                   HTTP_X_CSRFTOKEN=token, HTTP_X_REQUESTED_WITH='XMLHttpRequest')
+        self.assertEqual(self._audit_lines()[-1][1:],
+                         ['alice', 'e_stop_reset', 'not sent (MQTT not connected)'])
+
+    def test_estop_without_login_is_audited_as_anonymous(self):
+        c, token = self._csrf_client(login=False)
+        with mock.patch('amr_control.views.send_movement_command', return_value=True), \
+             mock.patch('amr_control.views.send_robot_command', return_value=True):
+            resp = c.post(reverse('estop'), HTTP_X_CSRFTOKEN=token)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self._audit_lines()[-1][1:], ['anonymous', 'e_stop', 'sent'])
+
+    def test_estop_is_audited_with_the_user(self):
+        c, token = self._csrf_client(login=True)
+        with mock.patch('amr_control.views.send_movement_command', return_value=True), \
+             mock.patch('amr_control.views.send_robot_command', return_value=False):
+            resp = c.post(reverse('estop'), HTTP_X_CSRFTOKEN=token)
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(self._audit_lines()[-1][1:],
+                         ['alice', 'e_stop', 'not sent (MQTT not connected)'])
+
+    def test_estop_via_mission_button_is_audited(self):
+        c, token = self._csrf_client(login=True)
+        with mock.patch('amr_control.views.send_robot_command', return_value=True):
+            c.post(reverse('handle_button'), data={'button_type': 'button2'},
+                   HTTP_X_CSRFTOKEN=token, HTTP_X_REQUESTED_WITH='XMLHttpRequest')
+        self.assertEqual(self._audit_lines()[-1][1:], ['alice', 'e_stop', 'sent'])
+
+    def test_audit_entry_has_a_timestamp(self):
+        from datetime import datetime
+        c, token = self._csrf_client(login=True)
+        with mock.patch('amr_control.views.send_movement_command', return_value=True), \
+             mock.patch('amr_control.views.send_robot_command', return_value=True):
+            c.post(reverse('estop'), HTTP_X_CSRFTOKEN=token)
+        datetime.fromisoformat(self._audit_lines()[-1][0])
+
+    def test_unwritable_audit_log_does_not_block_the_estop(self):
+        from amr_control import views
+        c, token = self._csrf_client(login=False)
+        with mock.patch.object(views, 'AUDIT_LOG', '/nonexistent/dir/audit.log'), \
+             mock.patch('amr_control.views.send_movement_command', return_value=True), \
+             mock.patch('amr_control.views.send_robot_command', return_value=True) as cmd:
+            resp = c.post(reverse('estop'), HTTP_X_CSRFTOKEN=token)
+        self.assertEqual(resp.status_code, 200)
+        cmd.assert_called_once_with('emergency_stop')
+
+    def test_pages_explain_that_reset_needs_standstill(self):
+        c = Client()
+        c.force_login(self.user)
+        resp = c.get(reverse('mission'))
+        self.assertContains(resp, 'id="reset-hint"')
+        self.assertContains(resp, 'standing still')
+        # Shared reset handler that watches robot_state and reports a refusal.
+        self.assertContains(resp, 'window.amrResetEstop')
+        self.assertContains(resp, 'Robot did NOT clear the e-stop')
 
 
 class JoystickInteractionTests(TestCase):
@@ -470,6 +602,151 @@ class ConfigPageTests(TestCase):
         self.assertEqual(data['control']['drive_type'], 'diff')
 
 
+class ConfigValidationTests(ConfigPageTests):
+    """Allow-list on the config page: nothing unsafe reaches robot.yaml."""
+
+    VALID = {
+        'identity__robot': 'cmexamini', 'identity__instance': 'cmexamini-002',
+        'identity__name': 'Mini #2', 'ros__domain_id': '13', 'nav_mode': 'mapping',
+        'control__drive_type': 'diff', 'control__limits__max_linear_x': '0.3',
+        'map__map_id': 'cmexamini_house', 'map__width': '20',
+    }
+
+    def _post(self, **changes):
+        self.client.force_login(self.user)
+        before = open(self.tmp.name).read()
+        resp = self.client.post(reverse('config'), {**self.VALID, **changes}, follow=True)
+        return resp, before, open(self.tmp.name).read()
+
+    def assert_refused(self, text, **changes):
+        resp, before, after = self._post(**changes)
+        self.assertEqual(after, before, "robot.yaml must not be written")
+        self.assertContains(resp, text)
+        self.assertContains(resp, 'Nothing was saved.')
+
+    def test_valid_values_are_saved(self):
+        resp, before, after = self._post(identity__robot='cmexa', identity__instance='cmexa-001',
+                                         ros__domain_id='101')
+        self.assertNotEqual(after, before)
+        self.assertIn('cmexa-001', after)
+
+    def test_shell_injection_in_instance_refused(self):
+        for bad in ('x$(reboot)', 'a;b', 'a b', 'Mini-1', '-lead', 'a' * 64, 'a\nROBOT=x', ''):
+            with self.subTest(bad=bad):
+                if bad == '':
+                    continue   # empty is allowed: render_config uses <robot>-001
+                self.assert_refused('Instance id may only contain', identity__instance=bad)
+
+    def test_unknown_robot_type_refused(self):
+        self.assert_refused('Robot type must be one of', identity__robot='cmexaiii;id')
+
+    def test_domain_id_out_of_range_refused(self):
+        for bad in ('102', '-1', '232'):
+            with self.subTest(bad=bad):
+                self.assert_refused('ROS domain id must be a whole number', ros__domain_id=bad)
+
+    def test_non_integer_and_non_finite_numbers_refused(self):
+        self.assert_refused('Invalid values for: ros.domain_id', ros__domain_id='12.5')
+        self.assert_refused('Invalid values for: ros.domain_id', ros__domain_id='inf')
+        self.assert_refused('Invalid values for: control.limits.max_linear_x',
+                            control__limits__max_linear_x='inf')
+        self.assert_refused('Invalid values for: control.limits.max_linear_x',
+                            control__limits__max_linear_x='nan')
+
+    def test_display_name_rules(self):
+        self.assert_refused('must not contain control characters',
+                            identity__name='Mini\nROBOT=evil')
+        self.assert_refused('at most 64 characters', identity__name='x' * 65)
+        resp, before, after = self._post(identity__name='Mini "#2" $(no) `shell`')
+        self.assertNotEqual(after, before)   # free text is fine; quoting is render_config's job
+
+    def test_map_id_and_drive_type_refused(self):
+        self.assert_refused('Map id may only contain', map__map_id='../etc')
+        self.assert_refused('Drive type must be one of', control__drive_type='tank')
+
+    def test_invalid_value_already_in_file_blocks_save(self):
+        with open(self.tmp.name, 'a') as f:
+            f.write("hardware: {brickd_lan: 'yes'}\n")
+        self.assert_refused('hardware.brickd_lan must be true or false')
+
+
+class RobotConfigValidateTests(TestCase):
+    """robot_config.validate() unit checks (same rules as render_config.validate)."""
+
+    def setUp(self):
+        from django_project import robot_config as rc
+        self.rc = rc
+
+    def test_skeleton_is_valid(self):
+        self.assertEqual(self.rc.validate(self.rc._skeleton()), [])
+
+    def test_optional_fields(self):
+        cfg = self.rc._skeleton()
+        cfg['ros']['discovery_range'] = 'SUBNET'
+        cfg['hardware'] = {'brickd_lan': True}
+        self.assertEqual(self.rc.validate(cfg), [])
+        cfg['ros']['discovery_range'] = 'subnet'
+        cfg['hardware']['brickd_lan'] = 'true'
+        self.assertEqual(len(self.rc.validate(cfg)), 2)
+
+    def test_domain_id_must_be_int(self):
+        cfg = self.rc._skeleton()
+        for bad in (True, '12', 12.0, '', 102):
+            with self.subTest(bad=bad):
+                cfg['ros']['domain_id'] = bad
+                self.assertEqual(len(self.rc.validate(cfg)), 1)
+
+    def test_nav_launch_and_nav_map(self):
+        cfg = self.rc._skeleton()
+        cfg['ros']['nav_launch'] = 'cmexaiii_nav_x.launch.py; reboot'
+        cfg['ros']['nav_map'] = 'a b'
+        self.assertEqual(len(self.rc.validate(cfg)), 2)
+
+    def test_skeleton_has_no_fleet_broker(self):
+        self.assertEqual(self.rc._skeleton()['mqtt']['remote_broker'], '')
+
+    def test_remote_broker(self):
+        # Same rules as cmexa_install render_config (documentation addresses).
+        cfg = self.rc._skeleton()
+        for good in ('fleet.example.org:1883', '192.0.2.10', '192.0.2.10:65535', 'broker',
+                     '', None):
+            with self.subTest(good=good):
+                cfg['mqtt']['remote_broker'] = good
+                self.assertEqual(self.rc.validate(cfg), [])
+        for bad in ('192.0.2.300', '192.0.2', 'host:0', 'host:65536', 'host:01', 'host:',
+                    ':1883', '-host', 'a..b', 'a b', 'host;reboot', 'host\n', '$(id)',
+                    '[2001:db8::1]:1883', 1883, True):
+            with self.subTest(bad=bad):
+                cfg['mqtt']['remote_broker'] = bad
+                problems = self.rc.validate(cfg)
+                self.assertEqual(len(problems), 1)
+                self.assertTrue(problems[0].startswith('mqtt.remote_broker'))
+
+    def test_dds_peers(self):
+        cfg = self.rc._skeleton()
+        for good in (['192.0.2.20'], ['a', 'b.example.org'], [], None, ['x'] * 16):
+            with self.subTest(good=good):
+                cfg['ros']['dds_peers'] = good
+                self.assertEqual(self.rc.validate(cfg), [])
+        for bad in ('192.0.2.20', ['192.0.2.20:7400'], ['a b'], ['a,b'], ['$(id)'], [7],
+                    ['192.0.2.256'], ['x'] * 17, {'a': 1}):
+            with self.subTest(bad=bad):
+                cfg['ros']['dds_peers'] = bad
+                problems = self.rc.validate(cfg)
+                self.assertEqual(len(problems), 1)
+                self.assertTrue(problems[0].startswith('ros.dds_peers'))
+
+    def test_render_warnings_parsed(self):
+        from amr_control import views
+        stderr = ("WARNING: no fleet broker configured (mqtt.remote_broker) — fleet bridge "
+                  "disabled.\n    Set mqtt.remote_broker: <host>[:port] in robot.yaml and "
+                  "redeploy.\nsomething else\n")
+        self.assertEqual(views._render_warnings(stderr), [
+            "WARNING: no fleet broker configured (mqtt.remote_broker) — fleet bridge "
+            "disabled. Set mqtt.remote_broker: <host>[:port] in robot.yaml and redeploy."])
+        self.assertEqual(views._render_warnings(''), [])
+
+
 class ConfigApplyTests(TestCase):
     """Phase 3: apply endpoint auth/guard + runtime live-reload on save."""
 
@@ -555,7 +832,7 @@ class MapTests(TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.calls = []
-        self.compose_rc, self.env_map = 0, None
+        self.compose_rc, self.env_map, self.env_quote = 0, None, "'"
         p = mock.patch('amr_control.views.subprocess.run', side_effect=self._run)
         p.start()
         self.addCleanup(p.stop)
@@ -567,7 +844,8 @@ class MapTests(TestCase):
             with open(self.yaml) as f:
                 name = self.env_map or yaml.safe_load(f)['ros'].get('nav_map', '')
             with open(self.os.path.join(self.dir, '.compose.env'), 'w') as f:
-                f.write(f'ROBOT=cmexamini\nNAV_MAP={name}\n')
+                q = self.env_quote
+                f.write(f'ROBOT={q}cmexamini{q}\nNAV_MAP={q}{name}{q}\n')
             return mock.Mock(returncode=0, stdout='', stderr='')
         return mock.Mock(returncode=self.compose_rc, stdout='', stderr='boom')
 
@@ -712,6 +990,14 @@ class MapTests(TestCase):
                          ['nav', 'up', '-d', '--no-deps', '--force-recreate', 'nav'])
         # The status of the old container must not be taken for the new one's.
         self.assertIsNone(self.mc.get_map_status())
+
+    def test_load_accepts_unquoted_env_of_older_cmexa_install(self):
+        self.env_quote = ''
+        self._status()
+        self._standing()
+        resp = self._post('map_load', map_name='hall')
+        self.assertContains(resp, 'navigation is restarting')
+        self.assertEqual(self._config()['ros']['nav_map'], 'hall')
 
     def test_new_map_switches_to_mapping(self):
         self._status(mode='localization', map_name='hall', map_id='hall')

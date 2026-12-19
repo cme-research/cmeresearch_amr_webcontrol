@@ -11,8 +11,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends mosquitto mosquitto-clients docker.io \
     && rm -rf /var/lib/apt/lists/*
 
-#COPY ./configs/mosquitto.conf /etc/mosquitto/mosquitto.conf
-COPY ./configs/bridge.conf /etc/mosquitto/mosquitto.conf
+# No broker config: this container runs no broker (see entrypoint.sh). The
+# robot's mosquitto bridge.conf is rendered by cmexa_install from robot.yaml.
 # Set work directory
 WORKDIR /app
 

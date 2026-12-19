@@ -14,6 +14,7 @@ import subprocess
 import shutil
 import threading
 import uuid
+import math
 import os
 import re
 
@@ -150,6 +151,7 @@ def button1_action(request):
 def button2_action(request):
     """Send emergency_stop command to the robot state machine via MQTT."""
     success = send_robot_command("emergency_stop")
+    _audit(request.user, 'e_stop', 'sent' if success else 'not sent (MQTT not connected)')
     message = "Emergency stop sent" if success else "Failed to send emergency_stop command"
     status = "success" if success else "error"
     if is_ajax(request):
@@ -161,10 +163,26 @@ def button2_action(request):
     return redirect('button_page')
 
 
+RESET_SENT_MESSAGE = ('Reset sent - the robot clears the e-stop only while it is standing '
+                      'still, watch the state badge')
+
+
 def button3_action(request):
-    """Send reset command to clear emergency stop and return to idle via MQTT."""
+    """Send reset command to clear emergency stop and return to idle via MQTT.
+
+    Only for a logged-in operator (the login middleware already enforces it;
+    checked here again because clearing an e-stop must never be anonymous).
+    sm_robot refuses the reset while the robot is moving; the request does
+    not wait for that, the page watches the robot_state the robot reports.
+    """
+    if not getattr(request.user, 'is_authenticated', False):
+        _audit(request.user, 'e_stop_reset', 'refused: not logged in')
+        return JsonResponse(
+            {'status': 'error', 'message': 'Login required', 'login_required': True},
+            status=401)
     success = send_robot_command("reset")
-    message = "Reset sent" if success else "Failed to send reset command"
+    _audit(request.user, 'e_stop_reset', 'sent' if success else 'not sent (MQTT not connected)')
+    message = RESET_SENT_MESSAGE if success else "Failed to send reset command"
     status = "success" if success else "error"
     if is_ajax(request):
         return JsonResponse({'status': status, 'message': message})
@@ -231,6 +249,7 @@ def estop_view(request):
     zero_ok = send_movement_command(linear_x=0.0, linear_y=0.0, angular_z=0.0)
     estop_ok = send_robot_command("emergency_stop")
     ok = zero_ok and estop_ok
+    _audit(request.user, 'e_stop', 'sent' if ok else 'not sent (MQTT not connected)')
     return JsonResponse({
         'status': 'success' if ok else 'error',
         'message': ('Emergency stop sent - waiting for the robot to confirm'
@@ -639,11 +658,17 @@ CONFIG_FIELDS = [
 
 
 def _coerce(kind, raw):
+    """Form text -> int/float/str. Raises ValueError for anything else."""
     raw = (raw or '').strip()
-    if kind == _INT:
-        return int(float(raw))
-    if kind == _FLOAT:
-        return float(raw)
+    if kind in (_INT, _FLOAT):
+        number = float(raw)
+        if not math.isfinite(number):     # 'inf' would lift a velocity limit
+            raise ValueError(raw)
+        if kind == _INT:
+            if not number.is_integer():
+                raise ValueError(raw)
+            return int(number)
+        return number
     return raw
 
 
@@ -678,8 +703,16 @@ def config_view(request):
                 rc.set_(cfg, 'ros.nav_launch', new_launch)
                 changed_boot = True
 
-        if errors:
-            messages.error(request, "Invalid values for: " + ", ".join(errors))
+        # Allow-list check of the whole result before anything is written:
+        # these values end up in the robot's start-up files (.compose.env,
+        # bridge.conf) via render_config.
+        problems = rc.validate(cfg)
+        if errors or problems:
+            if errors:
+                messages.error(request, "Invalid values for: " + ", ".join(errors))
+            for problem in problems:
+                messages.error(request, problem)
+            messages.error(request, "Nothing was saved.")
         else:
             try:
                 rc.save_config(cfg)
@@ -733,6 +766,10 @@ def _docker_env():
 
 
 def _audit(user, action, result):
+    """Append ``time, user, action, result`` to the audit log (never raises).
+
+    Used for config apply/maps and for the e-stop and its reset.
+    """
     try:
         from django.utils import timezone
         who = user.get_username() if getattr(user, 'is_authenticated', False) else 'anonymous'
@@ -773,7 +810,7 @@ def config_apply(request):
     robot = rc.get(rc.load_config(), 'identity.robot', 'cmexaiii')
     try:
         # 1. robot.yaml -> generated .compose.env + rendered bridge.conf
-        _render_compose_env()
+        render_warnings = _render_compose_env()
 
         # 2. recreate the affected containers with the new env. --no-deps keeps
         #    it off the webapp (this request) and brickd. mosquitto picks up the
@@ -788,6 +825,9 @@ def config_apply(request):
 
         _mc.reload_runtime_config()
         _audit(request.user, 'apply', 'ok')
+        # e.g. no fleet broker configured -> fleet bridge disabled
+        for warning in render_warnings:
+            messages.warning(request, warning)
         messages.success(
             request,
             "Applied — config rendered and the robot's containers restarted with "
@@ -931,7 +971,10 @@ def _switch_map(request, mode, name):
         _render_compose_env()
         if name:
             with open(os.path.join(DEPLOY_DIR, '.compose.env')) as f:
-                if f'NAV_MAP={name}' not in f.read().splitlines():
+                # cmexa_install >= #135 single-quotes every value; older
+                # versions wrote it bare. Accept both.
+                lines = f.read().splitlines()
+                if f"NAV_MAP='{name}'" not in lines and f'NAV_MAP={name}' not in lines:
                     raise RuntimeError("the robot's cmexa_install is too old to load maps")
         _mc.forget_map_status()
         r = _compose('--profile', 'nav', 'up', '-d', '--no-deps', '--force-recreate', 'nav')
@@ -957,10 +1000,26 @@ def _switch_map(request, mode, name):
 
 
 def _render_compose_env():
-    """robot.yaml -> generated .compose.env + rendered bridge.conf."""
+    """robot.yaml -> generated .compose.env + rendered bridge.conf.
+
+    Returns render_config's warnings (stderr paragraphs starting with
+    'WARNING:'), e.g. that no fleet broker is configured.
+    """
     r = subprocess.run(
         ['python3', 'scripts/render_config.py', '--config', 'robot.yaml',
          '--emit-env', '.compose.env', '--render-bridge'],
         cwd=DEPLOY_DIR, env=_docker_env(), capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
         raise RuntimeError(f"render_config: {(r.stderr or r.stdout).strip()[:300]}")
+    return _render_warnings(r.stderr or '')
+
+
+def _render_warnings(stderr):
+    """'WARNING: ...' paragraphs (with indented continuation lines) as strings."""
+    found = []
+    for line in stderr.splitlines():
+        if line.startswith('WARNING:'):
+            found.append(line.strip())
+        elif found and line.startswith(' ') and line.strip():
+            found[-1] += ' ' + line.strip()
+    return found
