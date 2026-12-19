@@ -810,7 +810,7 @@ def config_apply(request):
     robot = rc.get(rc.load_config(), 'identity.robot', 'cmexaiii')
     try:
         # 1. robot.yaml -> generated .compose.env + rendered bridge.conf
-        _render_compose_env()
+        render_warnings = _render_compose_env()
 
         # 2. recreate the affected containers with the new env. --no-deps keeps
         #    it off the webapp (this request) and brickd. mosquitto picks up the
@@ -825,6 +825,9 @@ def config_apply(request):
 
         _mc.reload_runtime_config()
         _audit(request.user, 'apply', 'ok')
+        # e.g. no fleet broker configured -> fleet bridge disabled
+        for warning in render_warnings:
+            messages.warning(request, warning)
         messages.success(
             request,
             "Applied — config rendered and the robot's containers restarted with "
@@ -994,10 +997,26 @@ def _switch_map(request, mode, name):
 
 
 def _render_compose_env():
-    """robot.yaml -> generated .compose.env + rendered bridge.conf."""
+    """robot.yaml -> generated .compose.env + rendered bridge.conf.
+
+    Returns render_config's warnings (stderr paragraphs starting with
+    'WARNING:'), e.g. that no fleet broker is configured.
+    """
     r = subprocess.run(
         ['python3', 'scripts/render_config.py', '--config', 'robot.yaml',
          '--emit-env', '.compose.env', '--render-bridge'],
         cwd=DEPLOY_DIR, env=_docker_env(), capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
         raise RuntimeError(f"render_config: {(r.stderr or r.stdout).strip()[:300]}")
+    return _render_warnings(r.stderr or '')
+
+
+def _render_warnings(stderr):
+    """'WARNING: ...' paragraphs (with indented continuation lines) as strings."""
+    found = []
+    for line in stderr.splitlines():
+        if line.startswith('WARNING:'):
+            found.append(line.strip())
+        elif found and line.startswith(' ') and line.strip():
+            found[-1] += ' ' + line.strip()
+    return found

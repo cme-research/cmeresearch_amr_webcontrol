@@ -1,6 +1,7 @@
 """Read/write access to robot.yaml (the single source of truth) for the config
 page. Phase 2: the webapp can edit robot.yaml; boot-time changes still require a
 container restart (Phase 3 will trigger that from the UI)."""
+import ipaddress
 import os
 import re
 
@@ -21,7 +22,9 @@ def _skeleton():
         'ros': {'domain_id': 12, 'nav_launch': 'cmexaiii_nav_mapping.launch.py', 'robot_env': 'house'},
         'images': {'robot_version': 'latest', 'webapp_version': 'latest'},
         'host': {'input_gid': ''},
-        'mqtt': {'broker_url': 'localhost', 'broker_port': 1883, 'remote_broker': '10.8.0.1:1883'},
+        # No fleet broker by default: its address is per site and set in
+        # robot.yaml (mqtt.remote_broker); without it the fleet bridge is off.
+        'mqtt': {'broker_url': 'localhost', 'broker_port': 1883, 'remote_broker': ''},
         'control': {
             'drive_type': 'mecanum',
             'limits': {'max_linear_x': 0.31, 'max_linear_y': 0.3, 'max_angular_z': 0.8},
@@ -113,6 +116,36 @@ INSTANCE_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
 NAV_LAUNCH_RE = re.compile(r'[a-z0-9][a-z0-9_]*\.launch\.py')
 MAP_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')   # as in map_manager
 _CONTROL_CHARS_RE = re.compile(r'[\x00-\x1f\x7f-\x9f\u2028\u2029]')
+# mqtt.remote_broker (<host>[:port]) and ros.dds_peers (hosts): host name or
+# IPv4 address, as in render_config.is_host / parse_broker.
+HOSTNAME_RE = re.compile(
+    r'(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+    r'(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*')
+PORT_RE = re.compile(r'[1-9][0-9]{0,4}')
+DDS_PEERS_MAX = 16
+
+
+def is_host(value):
+    """True for a host name or a dotted IPv4 address (nothing else)."""
+    if not isinstance(value, str):
+        return False
+    if re.fullmatch(r'[0-9.]+', value):
+        try:
+            ipaddress.IPv4Address(value)
+            return True
+        except ValueError:
+            return False
+    return bool(HOSTNAME_RE.fullmatch(value))
+
+
+def is_broker(value):
+    """True for 'host' or 'host:port' (port 1-65535)."""
+    if not isinstance(value, str):
+        return False
+    host, sep, port = value.partition(':')
+    if not is_host(host):
+        return False
+    return not sep or (bool(PORT_RE.fullmatch(port)) and int(port) <= 65535)
 
 
 def _absent(value):
@@ -177,5 +210,25 @@ def validate(data):
     drive = get(data, 'control.drive_type')
     if not _absent(drive) and drive not in DRIVE_TYPES:
         problems.append(f"Drive type must be one of {', '.join(DRIVE_TYPES)}, got {drive!r}.")
+
+    broker = get(data, 'mqtt.remote_broker')
+    if not _absent(broker) and not is_broker(broker):
+        problems.append(
+            "mqtt.remote_broker must be a host name or IPv4 address, optionally with :port "
+            f"(e.g. fleet.example.org:1883), got {broker!r}.")
+
+    peers = get(data, 'ros.dds_peers')
+    if not _absent(peers):
+        if not isinstance(peers, list):
+            problems.append(
+                f"ros.dds_peers must be a list of host names or IPv4 addresses, got {peers!r}.")
+        elif len(peers) > DDS_PEERS_MAX:
+            problems.append(f"ros.dds_peers may list at most {DDS_PEERS_MAX} hosts.")
+        else:
+            bad = [p for p in peers if not is_host(p)]
+            if bad:
+                problems.append(
+                    "ros.dds_peers may only contain host names or IPv4 addresses (no ports), "
+                    f"got {bad[0]!r}.")
 
     return problems
