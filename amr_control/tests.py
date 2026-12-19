@@ -832,7 +832,7 @@ class MapTests(TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.calls = []
-        self.compose_rc, self.env_map = 0, None
+        self.compose_rc, self.env_map, self.env_quote = 0, None, "'"
         p = mock.patch('amr_control.views.subprocess.run', side_effect=self._run)
         p.start()
         self.addCleanup(p.stop)
@@ -844,7 +844,8 @@ class MapTests(TestCase):
             with open(self.yaml) as f:
                 name = self.env_map or yaml.safe_load(f)['ros'].get('nav_map', '')
             with open(self.os.path.join(self.dir, '.compose.env'), 'w') as f:
-                f.write(f'ROBOT=cmexamini\nNAV_MAP={name}\n')
+                q = self.env_quote
+                f.write(f'ROBOT={q}cmexamini{q}\nNAV_MAP={q}{name}{q}\n')
             return mock.Mock(returncode=0, stdout='', stderr='')
         return mock.Mock(returncode=self.compose_rc, stdout='', stderr='boom')
 
@@ -989,6 +990,14 @@ class MapTests(TestCase):
                          ['nav', 'up', '-d', '--no-deps', '--force-recreate', 'nav'])
         # The status of the old container must not be taken for the new one's.
         self.assertIsNone(self.mc.get_map_status())
+
+    def test_load_accepts_unquoted_env_of_older_cmexa_install(self):
+        self.env_quote = ''
+        self._status()
+        self._standing()
+        resp = self._post('map_load', map_name='hall')
+        self.assertContains(resp, 'navigation is restarting')
+        self.assertEqual(self._config()['ros']['nav_map'], 'hall')
 
     def test_new_map_switches_to_mapping(self):
         self._status(mode='localization', map_name='hall', map_id='hall')

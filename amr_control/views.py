@@ -971,7 +971,10 @@ def _switch_map(request, mode, name):
         _render_compose_env()
         if name:
             with open(os.path.join(DEPLOY_DIR, '.compose.env')) as f:
-                if f'NAV_MAP={name}' not in f.read().splitlines():
+                # cmexa_install >= #135 single-quotes every value; older
+                # versions wrote it bare. Accept both.
+                lines = f.read().splitlines()
+                if f"NAV_MAP='{name}'" not in lines and f'NAV_MAP={name}' not in lines:
                     raise RuntimeError("the robot's cmexa_install is too old to load maps")
         _mc.forget_map_status()
         r = _compose('--profile', 'nav', 'up', '-d', '--no-deps', '--force-recreate', 'nav')
