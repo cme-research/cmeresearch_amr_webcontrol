@@ -602,6 +602,107 @@ class ConfigPageTests(TestCase):
         self.assertEqual(data['control']['drive_type'], 'diff')
 
 
+class ConfigValidationTests(ConfigPageTests):
+    """Allow-list on the config page: nothing unsafe reaches robot.yaml."""
+
+    VALID = {
+        'identity__robot': 'cmexamini', 'identity__instance': 'cmexamini-002',
+        'identity__name': 'Mini #2', 'ros__domain_id': '13', 'nav_mode': 'mapping',
+        'control__drive_type': 'diff', 'control__limits__max_linear_x': '0.3',
+        'map__map_id': 'cmexamini_house', 'map__width': '20',
+    }
+
+    def _post(self, **changes):
+        self.client.force_login(self.user)
+        before = open(self.tmp.name).read()
+        resp = self.client.post(reverse('config'), {**self.VALID, **changes}, follow=True)
+        return resp, before, open(self.tmp.name).read()
+
+    def assert_refused(self, text, **changes):
+        resp, before, after = self._post(**changes)
+        self.assertEqual(after, before, "robot.yaml must not be written")
+        self.assertContains(resp, text)
+        self.assertContains(resp, 'Nothing was saved.')
+
+    def test_valid_values_are_saved(self):
+        resp, before, after = self._post(identity__robot='cmexa', identity__instance='cmexa-001',
+                                         ros__domain_id='101')
+        self.assertNotEqual(after, before)
+        self.assertIn('cmexa-001', after)
+
+    def test_shell_injection_in_instance_refused(self):
+        for bad in ('x$(reboot)', 'a;b', 'a b', 'Mini-1', '-lead', 'a' * 64, 'a\nROBOT=x', ''):
+            with self.subTest(bad=bad):
+                if bad == '':
+                    continue   # empty is allowed: render_config uses <robot>-001
+                self.assert_refused('Instance id may only contain', identity__instance=bad)
+
+    def test_unknown_robot_type_refused(self):
+        self.assert_refused('Robot type must be one of', identity__robot='cmexaiii;id')
+
+    def test_domain_id_out_of_range_refused(self):
+        for bad in ('102', '-1', '232'):
+            with self.subTest(bad=bad):
+                self.assert_refused('ROS domain id must be a whole number', ros__domain_id=bad)
+
+    def test_non_integer_and_non_finite_numbers_refused(self):
+        self.assert_refused('Invalid values for: ros.domain_id', ros__domain_id='12.5')
+        self.assert_refused('Invalid values for: ros.domain_id', ros__domain_id='inf')
+        self.assert_refused('Invalid values for: control.limits.max_linear_x',
+                            control__limits__max_linear_x='inf')
+        self.assert_refused('Invalid values for: control.limits.max_linear_x',
+                            control__limits__max_linear_x='nan')
+
+    def test_display_name_rules(self):
+        self.assert_refused('must not contain control characters',
+                            identity__name='Mini\nROBOT=evil')
+        self.assert_refused('at most 64 characters', identity__name='x' * 65)
+        resp, before, after = self._post(identity__name='Mini "#2" $(no) `shell`')
+        self.assertNotEqual(after, before)   # free text is fine; quoting is render_config's job
+
+    def test_map_id_and_drive_type_refused(self):
+        self.assert_refused('Map id may only contain', map__map_id='../etc')
+        self.assert_refused('Drive type must be one of', control__drive_type='tank')
+
+    def test_invalid_value_already_in_file_blocks_save(self):
+        with open(self.tmp.name, 'a') as f:
+            f.write("hardware: {brickd_lan: 'yes'}\n")
+        self.assert_refused('hardware.brickd_lan must be true or false')
+
+
+class RobotConfigValidateTests(TestCase):
+    """robot_config.validate() unit checks (same rules as render_config.validate)."""
+
+    def setUp(self):
+        from django_project import robot_config as rc
+        self.rc = rc
+
+    def test_skeleton_is_valid(self):
+        self.assertEqual(self.rc.validate(self.rc._skeleton()), [])
+
+    def test_optional_fields(self):
+        cfg = self.rc._skeleton()
+        cfg['ros']['discovery_range'] = 'SUBNET'
+        cfg['hardware'] = {'brickd_lan': True}
+        self.assertEqual(self.rc.validate(cfg), [])
+        cfg['ros']['discovery_range'] = 'subnet'
+        cfg['hardware']['brickd_lan'] = 'true'
+        self.assertEqual(len(self.rc.validate(cfg)), 2)
+
+    def test_domain_id_must_be_int(self):
+        cfg = self.rc._skeleton()
+        for bad in (True, '12', 12.0, '', 102):
+            with self.subTest(bad=bad):
+                cfg['ros']['domain_id'] = bad
+                self.assertEqual(len(self.rc.validate(cfg)), 1)
+
+    def test_nav_launch_and_nav_map(self):
+        cfg = self.rc._skeleton()
+        cfg['ros']['nav_launch'] = 'cmexaiii_nav_x.launch.py; reboot'
+        cfg['ros']['nav_map'] = 'a b'
+        self.assertEqual(len(self.rc.validate(cfg)), 2)
+
+
 class ConfigApplyTests(TestCase):
     """Phase 3: apply endpoint auth/guard + runtime live-reload on save."""
 

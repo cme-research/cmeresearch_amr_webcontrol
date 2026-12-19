@@ -97,7 +97,27 @@ docker run --rm -p 8000:8000 \
 Notes:
 - The Docker image runs database migrations on startup and serves via Django’s development server.
 - For production, consider running gunicorn/uvicorn behind a reverse proxy and configure static files properly.
+- Web login: the image has no built-in password. On start it creates a
+  superuser only if none exists, from `CONFIG_WEB_USER` (default `admin`) and
+  `CONFIG_WEB_PASSWORD`; without `CONFIG_WEB_PASSWORD` no login is created and
+  an ERROR is logged (the e-stop page still works). An existing user's password
+  is never changed on start. Pass `-e CONFIG_WEB_PASSWORD=...` for a local run.
 - If you intend to use the Power menu (Shutdown/Restart) to control the host from inside a container, you will need additional privileges and a proper sudoers setup. This is generally not recommended; prefer host-level services.
+
+
+## Web login on a robot
+The login is set by `deploy.sh` in cmexa_install: on the first deploy it
+generates a random password into `secrets/webapp.env` in the deploy dir (mode
+600, not in git), prints it once, and compose passes it to this container. See
+cmexa_install `docs/operations.md`. `deploy.sh --reset-web-password` makes a
+new one.
+
+`deploy.sh` then runs `python manage.py set_web_password` in the container.
+The command sets the password of `CONFIG_WEB_USER` from `CONFIG_WEB_PASSWORD`
+(at least 12 characters), creates the user as superuser if it is missing, and
+disables the old built-in default password of any other user (robots deployed
+with images before this change still have it in their database). The
+container start logs a WARNING while any user still has that old password.
 
 
 ## Power menu (Shutdown/Restart) and sudo configuration
