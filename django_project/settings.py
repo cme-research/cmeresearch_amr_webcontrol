@@ -61,7 +61,7 @@ SECRET_KEY = _secret_key()
 DEBUG = _env_bool('DJANGO_DEBUG', False)
 
 # The robot is reached via changing LAN / VPN addresses, hence '*' by default;
-# restrict with DJANGO_ALLOWED_HOSTS="10.8.0.12,robot.local".
+# restrict with DJANGO_ALLOWED_HOSTS="192.0.2.10,robot.local" (example address).
 ALLOWED_HOSTS = [h.strip() for h in os.getenv('DJANGO_ALLOWED_HOSTS', '*').split(',') if h.strip()]
 
 

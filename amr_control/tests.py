@@ -702,6 +702,50 @@ class RobotConfigValidateTests(TestCase):
         cfg['ros']['nav_map'] = 'a b'
         self.assertEqual(len(self.rc.validate(cfg)), 2)
 
+    def test_skeleton_has_no_fleet_broker(self):
+        self.assertEqual(self.rc._skeleton()['mqtt']['remote_broker'], '')
+
+    def test_remote_broker(self):
+        # Same rules as cmexa_install render_config (documentation addresses).
+        cfg = self.rc._skeleton()
+        for good in ('fleet.example.org:1883', '192.0.2.10', '192.0.2.10:65535', 'broker',
+                     '', None):
+            with self.subTest(good=good):
+                cfg['mqtt']['remote_broker'] = good
+                self.assertEqual(self.rc.validate(cfg), [])
+        for bad in ('192.0.2.300', '192.0.2', 'host:0', 'host:65536', 'host:01', 'host:',
+                    ':1883', '-host', 'a..b', 'a b', 'host;reboot', 'host\n', '$(id)',
+                    '[2001:db8::1]:1883', 1883, True):
+            with self.subTest(bad=bad):
+                cfg['mqtt']['remote_broker'] = bad
+                problems = self.rc.validate(cfg)
+                self.assertEqual(len(problems), 1)
+                self.assertTrue(problems[0].startswith('mqtt.remote_broker'))
+
+    def test_dds_peers(self):
+        cfg = self.rc._skeleton()
+        for good in (['192.0.2.20'], ['a', 'b.example.org'], [], None, ['x'] * 16):
+            with self.subTest(good=good):
+                cfg['ros']['dds_peers'] = good
+                self.assertEqual(self.rc.validate(cfg), [])
+        for bad in ('192.0.2.20', ['192.0.2.20:7400'], ['a b'], ['a,b'], ['$(id)'], [7],
+                    ['192.0.2.256'], ['x'] * 17, {'a': 1}):
+            with self.subTest(bad=bad):
+                cfg['ros']['dds_peers'] = bad
+                problems = self.rc.validate(cfg)
+                self.assertEqual(len(problems), 1)
+                self.assertTrue(problems[0].startswith('ros.dds_peers'))
+
+    def test_render_warnings_parsed(self):
+        from amr_control import views
+        stderr = ("WARNING: no fleet broker configured (mqtt.remote_broker) — fleet bridge "
+                  "disabled.\n    Set mqtt.remote_broker: <host>[:port] in robot.yaml and "
+                  "redeploy.\nsomething else\n")
+        self.assertEqual(views._render_warnings(stderr), [
+            "WARNING: no fleet broker configured (mqtt.remote_broker) — fleet bridge "
+            "disabled. Set mqtt.remote_broker: <host>[:port] in robot.yaml and redeploy."])
+        self.assertEqual(views._render_warnings(''), [])
+
 
 class ConfigApplyTests(TestCase):
     """Phase 3: apply endpoint auth/guard + runtime live-reload on save."""
