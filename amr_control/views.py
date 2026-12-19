@@ -14,6 +14,7 @@ import subprocess
 import shutil
 import threading
 import uuid
+import math
 import os
 import re
 
@@ -657,11 +658,17 @@ CONFIG_FIELDS = [
 
 
 def _coerce(kind, raw):
+    """Form text -> int/float/str. Raises ValueError for anything else."""
     raw = (raw or '').strip()
-    if kind == _INT:
-        return int(float(raw))
-    if kind == _FLOAT:
-        return float(raw)
+    if kind in (_INT, _FLOAT):
+        number = float(raw)
+        if not math.isfinite(number):     # 'inf' would lift a velocity limit
+            raise ValueError(raw)
+        if kind == _INT:
+            if not number.is_integer():
+                raise ValueError(raw)
+            return int(number)
+        return number
     return raw
 
 
@@ -696,8 +703,16 @@ def config_view(request):
                 rc.set_(cfg, 'ros.nav_launch', new_launch)
                 changed_boot = True
 
-        if errors:
-            messages.error(request, "Invalid values for: " + ", ".join(errors))
+        # Allow-list check of the whole result before anything is written:
+        # these values end up in the robot's start-up files (.compose.env,
+        # bridge.conf) via render_config.
+        problems = rc.validate(cfg)
+        if errors or problems:
+            if errors:
+                messages.error(request, "Invalid values for: " + ", ".join(errors))
+            for problem in problems:
+                messages.error(request, problem)
+            messages.error(request, "Nothing was saved.")
         else:
             try:
                 rc.save_config(cfg)

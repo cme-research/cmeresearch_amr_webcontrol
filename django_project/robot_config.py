@@ -95,3 +95,87 @@ def set_(data, dotted, value):
     for k in keys[:-1]:
         node = node.setdefault(k, {})
     node[keys[-1]] = value
+
+
+# ── Allow-list for values that reach the robot's start-up files ─────────────
+# robot.yaml is compiled by cmexa_install's scripts/render_config.py into
+# .compose.env and the mosquitto bridge.conf, so these values end up in files
+# that a shell or docker compose reads. render_config.validate() enforces the
+# same rules; the webapp checks them itself too so it never writes a value
+# render_config would refuse (and stays safe with an older cmexa_install).
+# Keep both in step.
+ROBOT_TYPES = ('cmexaiii', 'cmexa', 'cmexamini')
+DISCOVERY_RANGES = ('LOCALHOST', 'SUBNET')
+DRIVE_TYPES = ('mecanum', 'diff')
+DOMAIN_ID_MIN, DOMAIN_ID_MAX = 0, 101
+NAME_MAX_LEN = 64
+INSTANCE_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
+NAV_LAUNCH_RE = re.compile(r'[a-z0-9][a-z0-9_]*\.launch\.py')
+MAP_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')   # as in map_manager
+_CONTROL_CHARS_RE = re.compile(r'[\x00-\x1f\x7f-\x9f\u2028\u2029]')
+
+
+def _absent(value):
+    return value is None or value == ''
+
+
+def validate(data):
+    """Problems with the config that must stop it being saved ([] = OK).
+
+    Each problem is a sentence an operator can act on. Absent optional fields
+    are fine (render_config fills in defaults).
+    """
+    problems = []
+
+    robot = get(data, 'identity.robot')
+    if not _absent(robot) and robot not in ROBOT_TYPES:
+        problems.append(f"Robot type must be one of {', '.join(ROBOT_TYPES)}, got {robot!r}.")
+
+    instance = get(data, 'identity.instance')
+    if not _absent(instance) and not (
+            isinstance(instance, str) and INSTANCE_RE.fullmatch(instance)):
+        problems.append(
+            "Instance id may only contain lower-case letters, digits and - (starting with "
+            f"a letter or digit, at most 63 characters), got {instance!r}.")
+
+    name = get(data, 'identity.name')
+    if not _absent(name):
+        if not isinstance(name, str):
+            problems.append(f"Display name must be text, got {name!r}.")
+        elif len(name) > NAME_MAX_LEN:
+            problems.append(f"Display name may be at most {NAME_MAX_LEN} characters long.")
+        elif _CONTROL_CHARS_RE.search(name):
+            problems.append("Display name must not contain control characters (e.g. line breaks).")
+
+    domain = get(data, 'ros.domain_id')
+    if domain is not None and (isinstance(domain, bool) or not isinstance(domain, int)
+                               or not DOMAIN_ID_MIN <= domain <= DOMAIN_ID_MAX):
+        problems.append(
+            f"ROS domain id must be a whole number from {DOMAIN_ID_MIN} to {DOMAIN_ID_MAX}, "
+            f"got {domain!r}.")
+
+    rng = get(data, 'ros.discovery_range')
+    if not _absent(rng) and rng not in DISCOVERY_RANGES:
+        problems.append(
+            f"ros.discovery_range must be one of {', '.join(DISCOVERY_RANGES)}, got {rng!r}.")
+
+    lan = get(data, 'hardware.brickd_lan')
+    if lan is not None and not isinstance(lan, bool):
+        problems.append(f"hardware.brickd_lan must be true or false, got {lan!r}.")
+
+    nav_launch = get(data, 'ros.nav_launch')
+    if not _absent(nav_launch) and not (
+            isinstance(nav_launch, str) and NAV_LAUNCH_RE.fullmatch(nav_launch)):
+        problems.append(f"ros.nav_launch must be a launch file name, got {nav_launch!r}.")
+
+    for key, label in (('ros.nav_map', 'ros.nav_map'), ('map.map_id', 'Map id')):
+        value = get(data, key)
+        if not _absent(value) and not (isinstance(value, str) and MAP_NAME_RE.fullmatch(value)):
+            problems.append(
+                f"{label} may only contain letters, digits, - and _, got {value!r}.")
+
+    drive = get(data, 'control.drive_type')
+    if not _absent(drive) and drive not in DRIVE_TYPES:
+        problems.append(f"Drive type must be one of {', '.join(DRIVE_TYPES)}, got {drive!r}.")
+
+    return problems

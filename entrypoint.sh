@@ -18,25 +18,12 @@ REDIR_PID=$!
 echo "Running Django migrations..."
 python3 manage.py migrate --noinput
 
-# Ensure the shared login account exists (and its password matches the env).
-# The SQLite DB lives in DJANGO_DATA_DIR; without a mounted data dir it is lost
-# on container recreation, so the account is (re-)seeded on every boot.
-# Credentials are overridable via env; defaults are robot/test.
-echo "Ensuring web login user..."
-python3 manage.py shell -c "
-import os
-from django.contrib.auth import get_user_model
-U = get_user_model()
-name = os.environ.get('CONFIG_WEB_USER', 'robot')
-pw = os.environ.get('CONFIG_WEB_PASSWORD', 'test')
-u, _ = U.objects.get_or_create(username=name)
-u.set_password(pw); u.is_active = True; u.is_staff = True; u.is_superuser = True; u.save()
-print('ensured web login user:', name)
-"
-
-if [ -z "${CONFIG_WEB_PASSWORD:-}" ] || [ "${CONFIG_WEB_PASSWORD}" = "test" ]; then
-    echo "WARNING: web login uses the default password - set CONFIG_WEB_PASSWORD in the deployment." >&2
-fi
+# Create the shared web login if there is none yet. Only with the password
+# from CONFIG_WEB_PASSWORD (deploy.sh in cmexa_install generates it); there is
+# no built-in password and an existing user's password is never changed here.
+# Logs an ERROR if no login could be created, but the webapp still starts.
+echo "Checking web login user..."
+python3 manage.py ensure_web_login
 
 # Start Django with gunicorn in the foreground.
 # - ONE worker: the MQTT client, the SSE subscriber registry and the live robot
