@@ -3,12 +3,28 @@ from django.urls import reverse
 from unittest import mock
 
 
+def _isolate_audit_log(test):
+    """Point views.AUDIT_LOG at a temp file for this test; return its path."""
+    import os
+    import shutil
+    import tempfile
+    from amr_control import views
+    d = tempfile.mkdtemp()
+    test.addCleanup(shutil.rmtree, d)
+    path = os.path.join(d, 'audit.log')
+    patcher = mock.patch.object(views, 'AUDIT_LOG', path)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    return path
+
+
 class ViewTests(TestCase):
     def setUp(self):
         from django.contrib.auth import get_user_model
         self.client = Client()
         self.user = get_user_model().objects.create_user(username='viewer', password='pw12345')
         self.client.force_login(self.user)
+        _isolate_audit_log(self)
 
     def test_root_page_renders(self):
         resp = self.client.get(reverse('teleop'))
@@ -198,6 +214,7 @@ class SecurityTests(TestCase):
     def setUp(self):
         from django.contrib.auth import get_user_model
         self.user = get_user_model().objects.create_user(username='op', password='pw12345')
+        _isolate_audit_log(self)
 
     def _csrf_client(self, login=False):
         """Client that enforces CSRF like a browser; returns (client, token)."""
@@ -293,6 +310,121 @@ class SecurityTests(TestCase):
         self.assertNotIn('mosquitto', args)
         self.assertEqual(args[args.index('--tail') + 1], '1000')
         proc.terminate.assert_called_once()
+
+
+class EstopResetAuditTests(TestCase):
+    """E-stop and reset are audited with the user; reset needs a login."""
+
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        self.user = get_user_model().objects.create_user(username='alice', password='pw12345')
+        self.audit = _isolate_audit_log(self)
+
+    def _audit_lines(self):
+        try:
+            with open(self.audit) as f:
+                return [line.rstrip('\n').split('\t') for line in f]
+        except FileNotFoundError:
+            return []
+
+    def _csrf_client(self, login):
+        c = Client(enforce_csrf_checks=True)
+        if login:
+            c.force_login(self.user)
+        c.get(reverse('login'))
+        return c, c.cookies['csrftoken'].value
+
+    def test_reset_without_login_is_refused_and_not_sent(self):
+        c, token = self._csrf_client(login=False)
+        with mock.patch('amr_control.views.send_robot_command') as cmd:
+            resp = c.post(reverse('handle_button'), data={'button_type': 'button3'},
+                          HTTP_X_CSRFTOKEN=token, HTTP_X_REQUESTED_WITH='XMLHttpRequest')
+        self.assertEqual(resp.status_code, 401)
+        cmd.assert_not_called()
+
+    def test_reset_view_checks_login_itself(self):
+        # Defence in depth: even without the login middleware no anonymous reset.
+        from django.contrib.auth.models import AnonymousUser
+        from django.test import RequestFactory
+        from amr_control import views
+        request = RequestFactory().post('/handle_button/', {'button_type': 'button3'})
+        request.user = AnonymousUser()
+        with mock.patch('amr_control.views.send_robot_command') as cmd:
+            resp = views.button3_action(request)
+        self.assertEqual(resp.status_code, 401)
+        cmd.assert_not_called()
+        self.assertEqual(self._audit_lines()[-1][1:],
+                         ['anonymous', 'e_stop_reset', 'refused: not logged in'])
+
+    def test_reset_is_audited_with_the_user(self):
+        c, token = self._csrf_client(login=True)
+        with mock.patch('amr_control.views.send_robot_command', return_value=True) as cmd:
+            resp = c.post(reverse('handle_button'), data={'button_type': 'button3'},
+                          HTTP_X_CSRFTOKEN=token, HTTP_X_REQUESTED_WITH='XMLHttpRequest')
+        self.assertEqual(resp.status_code, 200)
+        cmd.assert_called_once_with('reset')
+        self.assertIn('standing still', resp.json()['message'])
+        self.assertEqual(self._audit_lines()[-1][1:], ['alice', 'e_stop_reset', 'sent'])
+
+    def test_failed_reset_is_audited(self):
+        c, token = self._csrf_client(login=True)
+        with mock.patch('amr_control.views.send_robot_command', return_value=False):
+            c.post(reverse('handle_button'), data={'button_type': 'button3'},
+                   HTTP_X_CSRFTOKEN=token, HTTP_X_REQUESTED_WITH='XMLHttpRequest')
+        self.assertEqual(self._audit_lines()[-1][1:],
+                         ['alice', 'e_stop_reset', 'not sent (MQTT not connected)'])
+
+    def test_estop_without_login_is_audited_as_anonymous(self):
+        c, token = self._csrf_client(login=False)
+        with mock.patch('amr_control.views.send_movement_command', return_value=True), \
+             mock.patch('amr_control.views.send_robot_command', return_value=True):
+            resp = c.post(reverse('estop'), HTTP_X_CSRFTOKEN=token)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self._audit_lines()[-1][1:], ['anonymous', 'e_stop', 'sent'])
+
+    def test_estop_is_audited_with_the_user(self):
+        c, token = self._csrf_client(login=True)
+        with mock.patch('amr_control.views.send_movement_command', return_value=True), \
+             mock.patch('amr_control.views.send_robot_command', return_value=False):
+            resp = c.post(reverse('estop'), HTTP_X_CSRFTOKEN=token)
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(self._audit_lines()[-1][1:],
+                         ['alice', 'e_stop', 'not sent (MQTT not connected)'])
+
+    def test_estop_via_mission_button_is_audited(self):
+        c, token = self._csrf_client(login=True)
+        with mock.patch('amr_control.views.send_robot_command', return_value=True):
+            c.post(reverse('handle_button'), data={'button_type': 'button2'},
+                   HTTP_X_CSRFTOKEN=token, HTTP_X_REQUESTED_WITH='XMLHttpRequest')
+        self.assertEqual(self._audit_lines()[-1][1:], ['alice', 'e_stop', 'sent'])
+
+    def test_audit_entry_has_a_timestamp(self):
+        from datetime import datetime
+        c, token = self._csrf_client(login=True)
+        with mock.patch('amr_control.views.send_movement_command', return_value=True), \
+             mock.patch('amr_control.views.send_robot_command', return_value=True):
+            c.post(reverse('estop'), HTTP_X_CSRFTOKEN=token)
+        datetime.fromisoformat(self._audit_lines()[-1][0])
+
+    def test_unwritable_audit_log_does_not_block_the_estop(self):
+        from amr_control import views
+        c, token = self._csrf_client(login=False)
+        with mock.patch.object(views, 'AUDIT_LOG', '/nonexistent/dir/audit.log'), \
+             mock.patch('amr_control.views.send_movement_command', return_value=True), \
+             mock.patch('amr_control.views.send_robot_command', return_value=True) as cmd:
+            resp = c.post(reverse('estop'), HTTP_X_CSRFTOKEN=token)
+        self.assertEqual(resp.status_code, 200)
+        cmd.assert_called_once_with('emergency_stop')
+
+    def test_pages_explain_that_reset_needs_standstill(self):
+        c = Client()
+        c.force_login(self.user)
+        resp = c.get(reverse('mission'))
+        self.assertContains(resp, 'id="reset-hint"')
+        self.assertContains(resp, 'standing still')
+        # Shared reset handler that watches robot_state and reports a refusal.
+        self.assertContains(resp, 'window.amrResetEstop')
+        self.assertContains(resp, 'Robot did NOT clear the e-stop')
 
 
 class JoystickInteractionTests(TestCase):
