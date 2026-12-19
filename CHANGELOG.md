@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.11.0](https://github.com/cme-research/cmeresearch_amr_webcontrol/compare/jazzy-v0.10.0...jazzy-v0.11.0) (2026-12-19)
+
+
+### Neue Features
+
+* **estop:** audit e-stop and reset, explain refused reset ([c733145](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/c73314521281e765797b70fd9299bb8592b7c0b6))
+* **estop:** audit e-stop and reset, explain refused reset ([3c9e535](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/3c9e535f96814b8305144ddba841671750796695))
+* promote e-stop audit, per-robot login, config validation to jazzy ([eee3f64](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/eee3f64bf13f5d4eb7279ae00537a36d33b41c77))
+
+
+### Bug Fixes
+
+* **config:** no LAN addresses in the repo; validate fleet broker and DDS peers ([8da358b](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/8da358bdfa64137bd221a387f602a945f19e4c38))
+* **config:** no LAN addresses in the repo; validate fleet broker and DDS peers ([fc6193d](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/fc6193db6e4e5c5c72c616a60e6e97cd07f6e9d3))
+* **maps:** accept the quoted NAV_MAP value in .compose.env ([a2498a1](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/a2498a19e7a01beed68b9d8ae37e7ab29ff45862))
+* **maps:** accept the quoted NAV_MAP value in .compose.env ([8476877](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/8476877c8137fb3d57cc0a57ea69284df3d3f6dc))
+* **security:** no built-in web password, allow-list on the config page ([9950d57](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/9950d57767409b4589df367de1e960e16ddf4af0))
+* **security:** no built-in web password, allow-list on the config page ([a9baa82](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/a9baa8256a9b29ad1f2f5daa7c98c2692d9a0db0))
+
+
+### Dokumentation
+
+* **weblogin:** the image runs python3, not python ([eeab084](https://github.com/cme-research/cmeresearch_amr_webcontrol/commit/eeab08436b8e0e79206abc244415cd6596078169))
+
 ## [0.10.0](https://github.com/cme-research/cmeresearch_amr_webcontrol/compare/jazzy-v0.9.0...jazzy-v0.10.0) (2026-12-18)
 
 
