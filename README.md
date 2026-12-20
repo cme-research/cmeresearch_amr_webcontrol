@@ -120,6 +120,25 @@ with images before this change still have it in their database). The
 container start logs a WARNING while any user still has that old password.
 
 
+## No Docker access: cmexa-control
+The webapp has no Docker socket, no Docker CLI and no compose. On a robot,
+cmexa_install runs `cmexa-control`, the only container with the Docker socket,
+and the webapp asks it over a UNIX socket (`CMEXA_CONTROL_SOCKET`, default
+`/run/cmexa-control/control.sock`) for a fixed set of actions
+(`amr_control/control_client.py`):
+
+| Webapp feature | Action |
+|---|---|
+| Config page "Apply & restart" | `apply_config`: render robot.yaml, recreate mosquitto + hardware (+ nav if running) |
+| Load a map / start a new map | `restart_nav`: render robot.yaml, recreate nav |
+| Version badge | `status` of the stack's containers |
+| Log viewer | `logs` of the configured container (tail <= 1000) |
+
+Without the socket (local runs, `docker-compose.yml`) Apply and map switching
+say they are not available, the version badge shows `unknown` and the log
+viewer an error; everything else works. Tests mock the client.
+
+
 ## Power menu (Shutdown/Restart) and sudo configuration
 The endpoints POST /shutdown/ and POST /restart/ trigger:
 - sudo /sbin/shutdown -h now (shutdown)
