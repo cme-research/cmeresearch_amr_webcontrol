@@ -1,9 +1,10 @@
 """Deployed service-version introspection.
 
 The webapp talks to the robot over MQTT and is otherwise decoupled from the
-ROS2 stack, but it runs on the same host and already mounts the Docker socket
-read-only (the live-logs feature shells out to ``docker logs``). We reuse that
-access here to report the *deployed* version of every service container.
+ROS2 stack. It has no Docker access; cmexa-control (cmexa_install) reports the
+state, image and labels of the stack's containers (``status`` action, see
+amr_control.control_client). That is used here to show the *deployed* version
+of every service container.
 
 Each image is stamped by CI with the git commit it was built from via the
 standard OCI label ``org.opencontainers.image.revision``; the deploy pins the
@@ -14,10 +15,11 @@ us exactly what is live without touching the hardware/nav repos at all.
 ``nav`` is an opt-in compose profile, so its container may be absent — that is
 reported as ``running: False`` rather than an error.
 """
-import json
-import subprocess
 import threading
 import time
+
+from . import control_client
+
 
 def service_containers(robot=None):
     """(service key, container name) pairs as named by the cmexa_install compose.
@@ -38,10 +40,8 @@ def service_containers(robot=None):
 
 
 # Versions only change on a redeploy, so a short cache keeps page loads from
-# spawning a `docker inspect` per service every time.
+# asking the control service every time.
 _CACHE_TTL_SEC = 60.0
-_REVISION_LABEL = 'org.opencontainers.image.revision'
-_CREATED_LABEL = 'org.opencontainers.image.created'
 
 _cache = {'at': 0.0, 'data': None}
 _lock = threading.Lock()
@@ -75,14 +75,8 @@ def _friendly_version(tag, short_sha):
     return tag or 'unknown'
 
 
-def _inspect(container):
-    """Return a version record for one container.
-
-    A missing container (e.g. nav profile disabled) or unavailable Docker
-    socket yields a record with ``running: False`` rather than raising, so the
-    UI can show every service row regardless.
-    """
-    record = {
+def _empty_record(container):
+    return {
         'container': container,
         'running': False,
         'image': None,
@@ -92,50 +86,49 @@ def _inspect(container):
         'built': None,
         'version': 'unknown',
     }
-    try:
-        out = subprocess.run(
-            ['docker', 'inspect', container],
-            capture_output=True, text=True, timeout=5,
-        )
-    except FileNotFoundError:
-        record['error'] = 'docker CLI not available'
-        return record
-    except subprocess.TimeoutExpired:
-        record['error'] = 'docker inspect timed out'
-        return record
-    except Exception as exc:  # pragma: no cover - defensive
-        record['error'] = str(exc)
-        return record
 
-    if out.returncode != 0:
-        # `No such object` => not deployed; anything else => surface briefly.
-        stderr = (out.stderr or '').strip()
-        if stderr and 'No such object' not in stderr:
-            record['error'] = stderr
+
+def _record(container, info):
+    """Version record for one container from its control-service status.
+
+    A missing container (e.g. nav profile disabled) yields ``running: False``
+    rather than an error, so the UI can show every service row regardless.
+    """
+    record = _empty_record(container)
+    if not info or not info.get('exists'):
         return record
-
-    try:
-        info = json.loads(out.stdout)[0]
-    except (ValueError, IndexError):
-        record['error'] = 'unparseable docker inspect output'
-        return record
-
-    config = info.get('Config') or {}
-    labels = config.get('Labels') or {}
-    state = info.get('State') or {}
-
-    image = config.get('Image') or ''
-    revision = labels.get(_REVISION_LABEL)
+    image = info.get('image') or ''
+    revision = info.get('revision')
     short_sha = revision[:7] if revision else None
-
-    record['running'] = bool(state.get('Running'))
+    record['running'] = bool(info.get('running'))
     record['image'] = image or None
     record['tag'] = _tag_from_image(image)
     record['revision'] = revision
     record['revision_short'] = short_sha
-    record['built'] = labels.get(_CREATED_LABEL) or info.get('Created')
+    record['built'] = info.get('image_created') or info.get('created')
     record['version'] = _friendly_version(record['tag'], short_sha)
     return record
+
+
+def _collect():
+    services = service_containers()
+    names = [name for _, name in services]
+    if not control_client.available():
+        error = 'control service not available'
+        status = None
+    else:
+        try:
+            status, error = control_client.status(names), None
+        except control_client.ControlError as exc:
+            status, error = None, str(exc)
+    data = []
+    for key, name in services:
+        if status is None:
+            record = dict(_empty_record(name), error=error)
+        else:
+            record = _record(name, status.get(name))
+        data.append(dict(service=key, **record))
+    return data
 
 
 def get_service_versions(force=False):
@@ -146,7 +139,7 @@ def get_service_versions(force=False):
         if not force and cached is not None and (now - _cache['at']) < _CACHE_TTL_SEC:
             return cached
 
-    data = [dict(service=key, **_inspect(name)) for key, name in service_containers()]
+    data = _collect()
 
     with _lock:
         _cache['at'] = time.time()

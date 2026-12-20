@@ -6,9 +6,11 @@ RUN apt update && apt install -y python3 python3-pip systemd util-linux curl jq
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-# Install Mosquitto MQTT broker and clients
+# Install Mosquitto MQTT broker and clients. No Docker CLI: the webapp has no
+# Docker access; Apply, maps, logs and versions go through cmexa-control
+# (cmexa_install) over a UNIX socket.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends mosquitto mosquitto-clients docker.io \
+    && apt-get install -y --no-install-recommends mosquitto mosquitto-clients \
     && rm -rf /var/lib/apt/lists/*
 
 # No broker config: this container runs no broker (see entrypoint.sh). The

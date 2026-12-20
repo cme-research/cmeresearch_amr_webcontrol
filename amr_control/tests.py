@@ -293,23 +293,40 @@ class SecurityTests(TestCase):
         self.assertContains(resp, 'data-estop')
         self.assertNotContains(resp, 'id="estop-reset-btn"')
 
-    def test_docker_logs_ignores_container_param_and_kills_child(self):
+    def test_docker_logs_ignores_container_param_and_closes_stream(self):
         c = Client()
         c.force_login(self.user)
-        proc = mock.MagicMock()
-        proc.stdout = iter(['line1\n'])
-        proc.poll.return_value = None
-        with mock.patch('amr_control.views.subprocess.Popen', return_value=proc) as popen:
+        closed = []
+
+        def logs(container, tail):
+            try:
+                yield 'line1\n'
+                yield 'line2'
+            finally:
+                closed.append(True)
+
+        with mock.patch('amr_control.views.control_client.logs', side_effect=logs) as call:
             resp = c.get(reverse('docker_logs') + '?container=mosquitto&tail=99999')
             first = next(iter(resp.streaming_content))
             resp.close()
         self.assertIn(b'line1', first)
-        args = popen.call_args[0][0]
         from django_project import mqtt_client as mc
-        self.assertEqual(args[-1], mc.DOCKER_LOG_CONTAINER)
-        self.assertNotIn('mosquitto', args)
-        self.assertEqual(args[args.index('--tail') + 1], '1000')
-        proc.terminate.assert_called_once()
+        call.assert_called_once_with(mc.DOCKER_LOG_CONTAINER, 1000)
+        self.assertEqual(closed, [True])
+
+    def test_docker_logs_reports_control_errors(self):
+        from amr_control.control_client import ControlError
+        c = Client()
+        c.force_login(self.user)
+
+        def logs(container, tail):
+            raise ControlError('control service not reachable (FileNotFoundError)')
+            yield  # pragma: no cover
+
+        with mock.patch('amr_control.views.control_client.logs', side_effect=logs):
+            resp = c.get(reverse('docker_logs') + '?tail=x')
+            body = b''.join(resp.streaming_content)
+        self.assertIn(b'Error: control service not reachable', body)
 
 
 class EstopResetAuditTests(TestCase):
@@ -736,16 +753,6 @@ class RobotConfigValidateTests(TestCase):
                 self.assertEqual(len(problems), 1)
                 self.assertTrue(problems[0].startswith('ros.dds_peers'))
 
-    def test_render_warnings_parsed(self):
-        from amr_control import views
-        stderr = ("WARNING: no fleet broker configured (mqtt.remote_broker) — fleet bridge "
-                  "disabled.\n    Set mqtt.remote_broker: <host>[:port] in robot.yaml and "
-                  "redeploy.\nsomething else\n")
-        self.assertEqual(views._render_warnings(stderr), [
-            "WARNING: no fleet broker configured (mqtt.remote_broker) — fleet bridge "
-            "disabled. Set mqtt.remote_broker: <host>[:port] in robot.yaml and redeploy."])
-        self.assertEqual(views._render_warnings(''), [])
-
 
 class ConfigApplyTests(TestCase):
     """Phase 3: apply endpoint auth/guard + runtime live-reload on save."""
@@ -783,11 +790,34 @@ class ConfigApplyTests(TestCase):
         self.assertEqual(resp.status_code, 302)
         self.assertIn('/accounts/login/', resp.url)
 
-    def test_apply_no_ops_without_deploy_dir(self):
-        # DEPLOY_DIR unset in tests -> graceful redirect, no docker calls, no crash.
+    def test_apply_no_ops_without_control_service(self):
+        # No control socket in tests -> graceful redirect, no calls, no crash.
         self.client.force_login(self.user)
-        resp = self.client.post(reverse('config_apply'))
-        self.assertEqual(resp.status_code, 302)
+        with mock.patch('amr_control.views.control_client.apply_config') as apply:
+            resp = self.client.post(reverse('config_apply'), follow=True)
+        apply.assert_not_called()
+        self.assertContains(resp, 'One-click apply is not enabled here')
+
+    def _apply(self, **kwargs):
+        _isolate_audit_log(self)
+        self.client.force_login(self.user)
+        with mock.patch('amr_control.views.control_client.available', return_value=True), \
+                mock.patch('amr_control.views.control_client.apply_config', **kwargs) as apply:
+            resp = self.client.post(reverse('config_apply'), follow=True)
+        apply.assert_called_once_with()
+        return resp
+
+    def test_apply_asks_the_control_service(self):
+        resp = self._apply(return_value={
+            'ok': True, 'nav_restarted': False,
+            'warnings': ['WARNING: no fleet broker configured (mqtt.remote_broker)']})
+        self.assertContains(resp, 'Applied')
+        self.assertContains(resp, 'WARNING: no fleet broker configured')
+
+    def test_apply_shows_the_control_service_error(self):
+        from amr_control.control_client import ControlError
+        resp = self._apply(side_effect=ControlError('compose up hardware: boom'))
+        self.assertContains(resp, 'Apply failed: compose up hardware: boom')
 
     def test_runtime_save_applies_live(self):
         from django_project import mqtt_client as m
@@ -823,7 +853,7 @@ class MapTests(TestCase):
             f.write("identity: {robot: cmexamini}\n"
                     "ros: {domain_id: 13, nav_launch: cmexamini_nav_mapping.launch.py}\n")
         for target, name, value in (
-                (rc, 'ROBOT_CONFIG_PATH', self.yaml), (views, 'DEPLOY_DIR', self.dir),
+                (rc, 'ROBOT_CONFIG_PATH', self.yaml),
                 (views, 'AUDIT_LOG', os.path.join(self.dir, 'audit.log')),
                 (mc, 'current_map_status', None), (mc, '_last_seen', {}),
                 (mc, 'current_nav_status', 'idle'),
@@ -832,22 +862,20 @@ class MapTests(TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.calls = []
-        self.compose_rc, self.env_map, self.env_quote = 0, None, "'"
-        p = mock.patch('amr_control.views.subprocess.run', side_effect=self._run)
-        p.start()
-        self.addCleanup(p.stop)
+        self.compose_rc = 0
+        for name, kwargs in (('available', {'return_value': True}),
+                             ('restart_nav', {'side_effect': self._restart_nav})):
+            p = mock.patch(f'amr_control.views.control_client.{name}', **kwargs)
+            p.start()
+            self.addCleanup(p.stop)
 
-    def _run(self, cmd, **kwargs):
-        self.calls.append(cmd)
-        if 'scripts/render_config.py' in cmd:
-            import yaml
-            with open(self.yaml) as f:
-                name = self.env_map or yaml.safe_load(f)['ros'].get('nav_map', '')
-            with open(self.os.path.join(self.dir, '.compose.env'), 'w') as f:
-                q = self.env_quote
-                f.write(f'ROBOT={q}cmexamini{q}\nNAV_MAP={q}{name}{q}\n')
-            return mock.Mock(returncode=0, stdout='', stderr='')
-        return mock.Mock(returncode=self.compose_rc, stdout='', stderr='boom')
+    def _restart_nav(self):
+        """Stands in for cmexa-control: records robot.yaml as it was asked with."""
+        from amr_control.control_client import ControlError
+        self.calls.append(self._config())
+        if self.compose_rc:
+            raise ControlError('compose up nav: boom')
+        return {'ok': True, 'warnings': []}
 
     def _status(self, **changes):
         import json
@@ -984,20 +1012,11 @@ class MapTests(TestCase):
         self.assertEqual(ros['nav_launch'], 'cmexamini_nav_localization.launch.py')
         self.assertEqual(ros['nav_map'], 'hall')
         self.assertEqual(ros['domain_id'], 13)
-        compose = [c for c in self.calls if 'compose' in c]
-        self.assertEqual(len(compose), 1)
-        self.assertEqual(compose[0][-6:],
-                         ['nav', 'up', '-d', '--no-deps', '--force-recreate', 'nav'])
+        # Only nav is restarted, once, with the new config already written.
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0]['ros']['nav_map'], 'hall')
         # The status of the old container must not be taken for the new one's.
         self.assertIsNone(self.mc.get_map_status())
-
-    def test_load_accepts_unquoted_env_of_older_cmexa_install(self):
-        self.env_quote = ''
-        self._status()
-        self._standing()
-        resp = self._post('map_load', map_name='hall')
-        self.assertContains(resp, 'navigation is restarting')
-        self.assertEqual(self._config()['ros']['nav_map'], 'hall')
 
     def test_new_map_switches_to_mapping(self):
         self._status(mode='localization', map_name='hall', map_id='hall')
@@ -1039,12 +1058,13 @@ class MapTests(TestCase):
         self.assertContains(resp, 'boom')
         self._assert_not_switched()
 
-    def test_old_cmexa_install_does_not_load_the_wrong_map(self):
+    def test_switch_refused_without_control_service(self):
         self._status()
         self._standing()
-        self.env_map = 'something_else'
-        self._post('map_load', map_name='hall')
-        self.assertFalse([c for c in self.calls if 'compose' in c])
+        with mock.patch('amr_control.views.control_client.available', return_value=False):
+            resp = self._post('map_load', map_name='hall')
+        self.assertContains(resp, 'Maps cannot be switched here')
+        self.assertEqual(self.calls, [])
         self._assert_not_switched()
 
     def test_missing_robot_yaml_is_not_replaced(self):
@@ -1093,3 +1113,132 @@ class MapTests(TestCase):
         self.assertTrue(self._navigate('default'))
         self.assertTrue(self._navigate(''))
         self.assertFalse(self._navigate('hall'))
+
+
+class ControlClientTests(TestCase):
+    """The socket client of cmexa-control, against a fake service."""
+
+    def setUp(self):
+        import os
+        import shutil
+        import socket
+        import tempfile
+        import threading
+        from amr_control import control_client
+        self.cc = control_client
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        self.path = os.path.join(d, 'control.sock')
+        p = mock.patch.object(control_client, 'SOCKET_PATH', self.path)
+        p.start()
+        self.addCleanup(p.stop)
+        self.requests = []
+        self.replies = []
+        self.closed = threading.Event()
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.bind(self.path)
+        self.server.listen(4)
+        self.addCleanup(self.server.close)
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        import json
+        while True:
+            try:
+                conn, _ = self.server.accept()
+            except OSError:
+                return
+            with conn, conn.makefile('rw') as f:
+                self.requests.append(json.loads(f.readline()))
+                replies = self.replies.pop(0)
+                for reply in replies:
+                    f.write(json.dumps(reply) + '\n')
+                    f.flush()
+                if replies and f.readline() == '':     # until the client closes
+                    self.closed.set()
+
+    def test_available(self):
+        self.assertTrue(self.cc.available())
+        with mock.patch.object(self.cc, 'SOCKET_PATH', self.path + '.missing'):
+            self.assertFalse(self.cc.available())
+            with self.assertRaisesRegex(self.cc.ControlError, 'not reachable'):
+                self.cc.apply_config()
+
+    def test_actions_send_fixed_requests(self):
+        self.replies = [[{'ok': True, 'warnings': ['W'], 'nav_restarted': True}],
+                        [{'ok': True, 'warnings': []}],
+                        [{'ok': True, 'containers': [{'name': 'mosquitto', 'exists': False}]}]]
+        self.assertEqual(self.cc.apply_config()['warnings'], ['W'])
+        self.assertEqual(self.cc.restart_nav()['warnings'], [])
+        self.assertEqual(self.cc.status(['mosquitto']),
+                         {'mosquitto': {'name': 'mosquitto', 'exists': False}})
+        self.assertEqual(self.requests, [
+            {'action': 'apply_config'}, {'action': 'restart_nav'},
+            {'action': 'status', 'containers': ['mosquitto']}])
+
+    def test_errors_carry_the_service_message(self):
+        self.replies = [[{'ok': False, 'error': 'render_config: ERROR: robot.yaml is invalid'}],
+                        []]
+        with self.assertRaisesRegex(self.cc.ControlError,
+                                    '^render_config: ERROR: robot.yaml is invalid$'):
+            self.cc.apply_config()
+        with self.assertRaisesRegex(self.cc.ControlError, 'closed the connection'):
+            self.cc.restart_nav()
+
+    def test_logs_stream_and_close(self):
+        self.replies = [[{'ok': True}, {'line': 'a'}, {'line': 'b'}]]
+        stream = self.cc.logs('cmexaiii-hardware', 50)
+        self.assertEqual([next(stream), next(stream)], ['a', 'b'])
+        stream.close()
+        self.assertTrue(self.closed.wait(5), 'socket not closed')
+        self.assertEqual(self.requests, [{'action': 'logs', 'container': 'cmexaiii-hardware',
+                                          'tail': 50, 'follow': True}])
+        self.replies = [[{'ok': True}, {'line': 'x'}, {'end': True}],
+                        [{'ok': False, 'error': 'unknown container'}]]
+        self.assertEqual(list(self.cc.logs('mosquitto', 0, follow=False)), ['x'])
+        with self.assertRaisesRegex(self.cc.ControlError, 'unknown container'):
+            list(self.cc.logs('mosquitto', 1))
+
+
+class VersionsTests(TestCase):
+    """The version badge, read from cmexa-control's status."""
+
+    def setUp(self):
+        from amr_control import versions
+        self.v = versions
+        p = mock.patch.object(versions, 'service_containers', return_value=(
+            ('webapp', 'cmexa-webapp'), ('nav', 'cmexamini-nav')))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_records_from_status(self):
+        status = {
+            'cmexa-webapp': {
+                'name': 'cmexa-webapp', 'exists': True, 'running': True,
+                'image': 'ghcr.io/cme-research/cmeresearch_amr_webcontrol:jazzy-latest',
+                'created': '2026-12-01', 'revision': '0123456789abcdef',
+                'image_created': '2026-11-30'},
+            'cmexamini-nav': {'name': 'cmexamini-nav', 'exists': False, 'running': False},
+        }
+        with mock.patch.object(self.v.control_client, 'available', return_value=True), \
+                mock.patch.object(self.v.control_client, 'status', return_value=status) as st:
+            data = self.v.get_service_versions(force=True)
+        st.assert_called_once_with(['cmexa-webapp', 'cmexamini-nav'])
+        self.assertEqual(data[0]['service'], 'webapp')
+        self.assertTrue(data[0]['running'])
+        self.assertEqual(data[0]['tag'], 'jazzy-latest')
+        self.assertEqual(data[0]['version'], '0123456')      # moving tag -> sha
+        self.assertEqual(data[0]['built'], '2026-11-30')
+        self.assertEqual(data[1], dict(self.v._empty_record('cmexamini-nav'), service='nav'))
+
+    def test_without_control_service(self):
+        with mock.patch.object(self.v.control_client, 'available', return_value=False):
+            data = self.v.get_service_versions(force=True)
+        self.assertEqual([r['error'] for r in data], ['control service not available'] * 2)
+        self.assertFalse(any(r['running'] for r in data))
+        from amr_control.control_client import ControlError
+        with mock.patch.object(self.v.control_client, 'available', return_value=True), \
+                mock.patch.object(self.v.control_client, 'status',
+                                  side_effect=ControlError('docker inspect timed out')):
+            data = self.v.get_service_versions(force=True)
+        self.assertEqual(data[0]['error'], 'docker inspect timed out')
